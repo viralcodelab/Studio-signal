@@ -1,0 +1,16 @@
+{
+  "name": "studio-signal",
+  "version": "1.0.0",
+  "description": "Local dashboard for Threads lead processing and vertical content generation",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "keywords": ["threads", "instagram", "content-generation", "ai", "motion-design"],
+  "license": "MIT"
+}

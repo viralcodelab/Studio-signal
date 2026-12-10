@@ -1,0 +1,1095 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const envFile = path.join(ROOT, '.env');
+if (fs.existsSync(envFile)) {
+  for (const raw of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const at = line.indexOf('=');
+    if (at < 1) continue;
+    const key = line.slice(0, at).trim();
+    const value = line.slice(at + 1).trim().replace(/^(['"])(.*)\1$/, '$2');
+    if (!process.env[key]) process.env[key] = value;
+  }
+}
+const PORT = Number(process.env.PORT || 4317);
+// На Railway биндим на 0.0.0.0, локально — 127.0.0.1
+const HOST = process.env.RAILWAY_ENVIRONMENT ? '0.0.0.0' : '127.0.0.1';
+// SQLite на persistent volume (Railway: /data, локально: ./data)
+const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(ROOT, 'data');
+const DB_FILE = path.join(DATA_DIR, 'app.db');
+const MEDIA_DIR = path.join(ROOT, 'media');
+const WORKFLOW_DIR = path.join(ROOT, 'workflows');
+const API_VERSION = process.env.META_API_VERSION || 'v27.0';
+const THREADS_GRAPH = process.env.THREADS_GRAPH_URL || 'https://graph.threads.com/v1.0';
+const IG_GRAPH = process.env.INSTAGRAM_GRAPH_URL || `https://graph.instagram.com/${API_VERSION}`;
+const OPENROUTER_BASE = (process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+const OPENROUTER_DEFAULT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b:free';
+const APP_URL = process.env.APP_URL || `http://localhost:${PORT}`;
+const IG_REDIRECT = process.env.INSTAGRAM_REDIRECT_URI || `${APP_URL}/oauth/instagram/callback`;
+const THREADS_REDIRECT = process.env.THREADS_REDIRECT_URI || `${APP_URL}/oauth/threads/callback`;
+
+fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
+fs.mkdirSync(MEDIA_DIR, { recursive: true });
+fs.mkdirSync(WORKFLOW_DIR, { recursive: true });
+
+const db = new DatabaseSync(DB_FILE);
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS connections (
+    provider TEXT PRIMARY KEY, user_id TEXT NOT NULL, username TEXT,
+    token_cipher TEXT NOT NULL, expires_at TEXT, metadata TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS leads (
+    id TEXT PRIMARY KEY, platform TEXT NOT NULL, external_id TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL, username TEXT, text TEXT NOT NULL, permalink TEXT,
+    created_at TEXT, status TEXT NOT NULL DEFAULT 'new', score INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '', need TEXT NOT NULL DEFAULT '', budget TEXT NOT NULL DEFAULT '',
+    timing TEXT NOT NULL DEFAULT '', reply_draft TEXT NOT NULL DEFAULT '',
+    sent_reply TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    UNIQUE(platform, external_id), UNIQUE(platform, dedupe_key)
+  );
+  CREATE TABLE IF NOT EXISTS content (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, concept TEXT NOT NULL DEFAULT '',
+    script TEXT NOT NULL DEFAULT '', caption TEXT NOT NULL DEFAULT '',
+    hook TEXT NOT NULL DEFAULT '', media_path TEXT NOT NULL DEFAULT '', media_url TEXT NOT NULL DEFAULT '',
+    platforms TEXT NOT NULL DEFAULT '["threads"]', status TEXT NOT NULL DEFAULT 'draft',
+    scheduled_at TEXT, published_at TEXT, external_id TEXT NOT NULL DEFAULT '',
+    metadata TEXT NOT NULL DEFAULT '{}', ai_generated INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS insights (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, scope TEXT NOT NULL,
+    external_id TEXT NOT NULL, content_id TEXT NOT NULL DEFAULT '', metrics TEXT NOT NULL,
+    collected_at TEXT NOT NULL, UNIQUE(provider,scope,external_id)
+  );
+  CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
+`);
+const contentColumns = new Set(db.prepare('PRAGMA table_info(content)').all().map(row => row.name));
+if (!contentColumns.has('ai_generated')) db.exec('ALTER TABLE content ADD COLUMN ai_generated INTEGER NOT NULL DEFAULT 0');
+const leadColumns = new Set(db.prepare('PRAGMA table_info(leads)').all().map(row => row.name));
+if (!leadColumns.has('outcome')) db.exec("ALTER TABLE leads ADD COLUMN outcome TEXT NOT NULL DEFAULT ''");
+
+const secretPath = path.join(ROOT, 'data', '.token-key');
+if (!fs.existsSync(secretPath)) fs.writeFileSync(secretPath, crypto.randomBytes(32), { mode: 0o600, flag: 'wx' });
+const tokenKey = fs.readFileSync(secretPath);
+function seal(value) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', tokenKey, iv);
+  const data = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  return [iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), data.toString('base64url')].join('.');
+}
+function unseal(value) {
+  const [iv, tag, body] = value.split('.');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', tokenKey, Buffer.from(iv, 'base64url'));
+  decipher.setAuthTag(Buffer.from(tag, 'base64url'));
+  return Buffer.concat([decipher.update(Buffer.from(body, 'base64url')), decipher.final()]).toString('utf8');
+}
+
+const defaults = {
+  keywords: 'ищу подрядчика\nнужен специалист\nищу smm',
+  scan_interval_minutes: '15',
+  auto_scan: 'false',
+  auto_reply: 'false',
+  auto_reply_daily_cap: '5',
+  approval_required: 'true',
+  comfy_url: process.env.COMFY_URL || 'http://127.0.0.1:8188',
+  comfy_workflow: process.env.COMFY_WORKFLOW || '',
+  openai_model: process.env.OPENAI_MODEL || 'gpt-4.1-mini',
+  public_media_base_url: process.env.PUBLIC_MEDIA_BASE_URL || '',
+  brand_brief: '',
+  ffmpeg_path: process.env.FFMPEG_PATH || 'ffmpeg',
+  // Бренд для рендера
+  brand_bg_color: '#0A0A0F',
+  brand_bg_gradient: '',
+  brand_font_path: '',
+  brand_font_size: '72',
+  brand_font_color: 'white',
+  brand_box_color: '0x000000CC',
+  // Недельная генерация
+  auto_weekly_content: 'false',
+  weekly_concept: 'Рекламный ролик для моушн-студии: быстро, качественно, под ключ',
+  // Telegram уведомления
+  telegram_bot_token: process.env.TELEGRAM_BOT_TOKEN || '',
+  telegram_chat_id: process.env.TELEGRAM_CHAT_ID || ''
+};
+for (const [k, v] of Object.entries(defaults)) db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(k, v);
+
+const oauthStates = new Map();
+const lastRefreshAttempt = new Map();
+const now = () => new Date().toISOString();
+const uuid = () => crypto.randomUUID();
+const stmt = (sql) => db.prepare(sql);
+function setting(key) { return stmt('SELECT value FROM settings WHERE key=?').get(key)?.value ?? ''; }
+function saveSettings(patch) {
+  for (const [key, value] of Object.entries(patch)) {
+    if (!(key in defaults)) continue;
+    stmt('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, String(value));
+  }
+}
+function addEvent(kind, detail = '') { stmt('INSERT INTO events(kind,detail,created_at) VALUES(?,?,?)').run(kind, String(detail).slice(0, 1000), now()); }
+
+async function sendTelegram(text) {
+  const token = setting('telegram_bot_token') || process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = setting('telegram_chat_id') || process.env.TELEGRAM_CHAT_ID;
+  if (!token || !chatId) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text: text.slice(0, 4000), parse_mode: 'HTML' }),
+      signal: AbortSignal.timeout(5000)
+    });
+  } catch (e) {
+    addEvent('telegram_error', e.message);
+  }
+}
+function publicConnection(provider) {
+  const c = stmt('SELECT user_id,username,expires_at,updated_at FROM connections WHERE provider=?').get(provider);
+  return c ? { connected: true, ...c } : { connected: false };
+}
+
+function aiProviderStatus() {
+  if (process.env.OPENROUTER_API_KEY) {
+    const model = process.env.OPENROUTER_MODEL || OPENROUTER_DEFAULT_MODEL;
+    return { configured: true, provider: 'OpenRouter', model, free: model.endsWith(':free') };
+  }
+  if (process.env.OPENAI_API_KEY) {
+    return { configured: true, provider: 'OpenAI', model: process.env.OPENAI_MODEL || setting('openai_model') || 'gpt-4.1-mini', free: false };
+  }
+  return { configured: false, provider: '', model: '', free: false };
+}
+
+function completionText(content) {
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) return content.map(part => typeof part === 'string' ? part : part?.text || '').join('').trim();
+  return '';
+}
+
+async function generateText(prompt, maxTokens) {
+  if (process.env.OPENROUTER_API_KEY) {
+    const result = await fetchJSON(`${OPENROUTER_BASE}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${process.env.OPENROUTER_API_KEY}` },
+      body: JSON.stringify({
+        model: process.env.OPENROUTER_MODEL || OPENROUTER_DEFAULT_MODEL,
+        messages: [{ role: 'user', content: prompt }],
+        max_tokens: maxTokens,
+        reasoning: { effort: 'low', exclude: true }
+      })
+    }, 120_000);
+    const out = completionText(result.choices?.[0]?.message?.content);
+    if (!out) throw new Error('OpenRouter не вернул текст. Проверьте лимиты и выбранную модель.');
+    return out;
+  }
+  if (process.env.OPENAI_API_KEY) {
+    const result = await fetchJSON('https://api.openai.com/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: JSON.stringify({ model: process.env.OPENAI_MODEL || setting('openai_model') || 'gpt-4.1-mini', input: prompt, max_output_tokens: maxTokens })
+    });
+    const out = result.output_text || result.output?.flatMap(x => x.content || []).find(x => x.type === 'output_text')?.text;
+    if (!out) throw new Error('OpenAI не вернул текст');
+    return out.trim();
+  }
+  throw new Error('Настройте OPENROUTER_API_KEY или OPENAI_API_KEY в локальном .env.');
+}
+function tokenFor(provider) {
+  const c = stmt('SELECT token_cipher FROM connections WHERE provider=?').get(provider);
+  if (!c) throw new Error(`${provider} не подключён`);
+  return unseal(c.token_cipher);
+}
+function storeConnection(provider, userId, username, accessToken, expiresIn, metadata = {}) {
+  const expiresAt = expiresIn ? new Date(Date.now() + Number(expiresIn) * 1000).toISOString() : null;
+  stmt(`INSERT INTO connections(provider,user_id,username,token_cipher,expires_at,metadata,updated_at)
+    VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider) DO UPDATE SET user_id=excluded.user_id,username=excluded.username,
+    token_cipher=excluded.token_cipher,expires_at=excluded.expires_at,metadata=excluded.metadata,updated_at=excluded.updated_at`)
+    .run(provider, String(userId), username || '', seal(accessToken), expiresAt, JSON.stringify(metadata), now());
+}
+
+async function fetchJSON(url, options = {}, timeoutMs = 45_000) {
+  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+  const text = await response.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = { raw: text.slice(0, 1500) }; }
+  if (!response.ok || data?.error) {
+    const msg = data?.error?.message || data?.error_description || data?.message || `HTTP ${response.status}`;
+    throw new Error(msg);
+  }
+  return data;
+}
+function paramsForm(obj) { return new URLSearchParams(Object.entries(obj).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [k, String(v)])); }
+function graphUrl(base, endpoint, query = {}) {
+  const url = new URL(`${base}/${endpoint.replace(/^\//, '')}`);
+  for (const [key, value] of Object.entries(query)) if (value !== undefined && value !== '') url.searchParams.set(key, value);
+  return url;
+}
+async function graphPost(base, endpoint, fields, accessToken) {
+  const body = paramsForm({ ...fields, access_token: accessToken });
+  return fetchJSON(`${base}/${endpoint.replace(/^\//, '')}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body });
+}
+async function graphGet(base, endpoint, fields, accessToken) {
+  return fetchJSON(graphUrl(base, endpoint, { ...fields, access_token: accessToken }));
+}
+function normalizeText(s) { return String(s || '').toLocaleLowerCase('ru').replace(/https?:\/\/\S+/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' '); }
+const SEARCH_STOP_WORDS = new Set(['ищу', 'ищем', 'ищет', 'ищется', 'ищите', 'нужен', 'нужна', 'нужно', 'нужны', 'требуется', 'требуются', 'looking', 'need', 'needed', 'hiring']);
+function searchToken(phrase) {
+  const words = normalizeText(phrase).split(' ').filter(word => word.length >= 3 && /\p{L}/u.test(word) && !SEARCH_STOP_WORDS.has(word));
+  return words.sort((a, b) => b.length - a.length)[0] || '';
+}
+function extractQualification(text, timestamp) {
+  const t = text.toLocaleLowerCase('ru');
+  const ageHours = Math.max(0, (Date.now() - new Date(timestamp || now()).getTime()) / 3_600_000);
+  const freshness = Math.max(0, Math.round(25 - ageHours / 4));
+  const needMatch = text.match(/(?:нужен|нужна|нужно|ищу|интересует|требуется|хочу)\s+[^.!?\n]{2,100}/iu);
+  const budgetMatch = text.match(/(?:\d[\d\s.,]{2,}\s*(?:₽|руб(?:лей|ля)?|р\.?|\$|€)|бюджет[^.!?\n]{0,50})/iu);
+  const timingMatch = text.match(/(?:срочно|сегодня|на этой неделе|на следующей неделе|через\s+недел|в течение\s+\d+\s*(?:дн|нед|мес)|до\s+(?:конца|\d|понедельник|вторник|среды|четверга|пятницы|субботы|воскресенья|пн|вт|ср|чт|пт|сб|вс)|к\s+\d{1,2})[^.!?\n]*/iu);
+  let score = freshness;
+  if (needMatch) score += 25;
+  if (budgetMatch) score += 25;
+  if (timingMatch) score += 25;
+  if (/подрядчик|специалист|услуга|заказать|стоимость|коммерческ|клиент/i.test(t)) score += 10;
+  score = Math.min(100, score);
+  const missing = [];
+  if (!needMatch) missing.push('задача неясна');
+  if (!budgetMatch) missing.push('бюджет не указан');
+  if (!timingMatch) missing.push('сроки не указаны');
+  return { score, need: needMatch?.[0] || '', budget: budgetMatch?.[0] || '', timing: timingMatch?.[0] || '', reason: `${freshness ? 'свежий пост' : 'старый пост'}; ${missing.length ? `уточнить: ${missing.join(', ')}` : 'задача, бюджет и сроки указаны'}`, needsHuman: missing.length > 0 };
+}
+function addLead(item, platform = 'threads') {
+  const text = item.text || '';
+  const dedupe = crypto.createHash('sha256').update(`${String(item.username || '').toLowerCase()}|${normalizeText(text)}`).digest('hex');
+  const q = extractQualification(text, item.timestamp);
+  const id = uuid();
+  const sensitive = /медицин|лечени|диагноз|болезн|кредит|ипотек|долг|инвести|юрид|адвокат|преступлен|судеб|психолог|насили|дискримин|увольн|пособи/i.test(text);
+  const status = q.needsHuman || sensitive ? 'needs_review' : 'new';
+  const reason = sensitive ? `${q.reason}; чувствительная тема — проверка человеком` : q.reason;
+  const result = stmt(`INSERT OR IGNORE INTO leads(id,platform,external_id,dedupe_key,username,text,permalink,created_at,status,score,reason,need,budget,timing,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, platform, String(item.id || id), dedupe, item.username || '', text,
+      item.permalink || '', item.timestamp || now(), status, q.score, reason, q.need, q.budget, q.timing, now());
+  return result.changes ? { added: true, status, score: q.score } : { added: false, status: 'duplicate' };
+}
+
+async function exchangeThreads(code) {
+  const clientId = process.env.THREADS_APP_ID;
+  const clientSecret = process.env.THREADS_APP_SECRET;
+  if (!clientId || !clientSecret) throw new Error('В .env не заполнены THREADS_APP_ID и THREADS_APP_SECRET');
+  const short = await fetchJSON('https://graph.threads.com/oauth/access_token', {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: paramsForm({ client_id: clientId, client_secret: clientSecret, grant_type: 'authorization_code', redirect_uri: THREADS_REDIRECT, code })
+  });
+  let token = short.access_token;
+  let expiry = short.expires_in || 3600;
+  try {
+    const long = await fetchJSON(graphUrl('https://graph.threads.com', 'access_token', {
+      grant_type: 'th_exchange_token', client_secret: clientSecret, access_token: token
+    }));
+    if (long.access_token) { token = long.access_token; expiry = long.expires_in || 5_184_000; }
+  } catch (e) { addEvent('token_exchange_note', e.message); }
+  const me = await graphGet(THREADS_GRAPH, 'me', { fields: 'id,username' }, token);
+  storeConnection('threads', me.id || short.user_id, me.username, token, expiry, { scopes: short.permissions || [] });
+  addEvent('threads_connected', me.username || me.id);
+}
+
+async function exchangeInstagram(code) {
+  const clientId = process.env.INSTAGRAM_APP_ID;
+  const clientSecret = process.env.INSTAGRAM_APP_SECRET;
+  if (!clientId || !clientSecret) throw new Error('В .env не заполнены INSTAGRAM_APP_ID и INSTAGRAM_APP_SECRET');
+  const short = await fetchJSON('https://api.instagram.com/oauth/access_token', {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: paramsForm({ client_id: clientId, client_secret: clientSecret, grant_type: 'authorization_code', redirect_uri: IG_REDIRECT, code })
+  });
+  let token = short.access_token;
+  let expiry = short.expires_in || 5_184_000;
+  try {
+    const long = await fetchJSON(graphUrl('https://graph.instagram.com', 'access_token', {
+      grant_type: 'ig_exchange_token', client_secret: clientSecret, access_token: token
+    }));
+    if (long.access_token) { token = long.access_token; expiry = long.expires_in || 5_184_000; }
+  } catch (e) { addEvent('instagram_token_note', e.message); }
+  const me = await graphGet(IG_GRAPH, 'me', { fields: 'user_id,username' }, token);
+  storeConnection('instagram', me.user_id || me.id || short.user_id, me.username, token, expiry, {});
+  addEvent('instagram_connected', me.username || me.user_id || 'Instagram');
+}
+
+async function refreshLongLivedTokens() {
+  for (const provider of ['threads', 'instagram']) {
+    const c = stmt('SELECT token_cipher,expires_at FROM connections WHERE provider=?').get(provider);
+    if (!c || !c.expires_at || new Date(c.expires_at).getTime() - Date.now() > 7 * 86400_000) continue;
+    if (Date.now() - (lastRefreshAttempt.get(provider) || 0) < 6 * 3600_000) continue;
+    lastRefreshAttempt.set(provider, Date.now());
+    try {
+      const base = provider === 'threads' ? 'https://graph.threads.com' : 'https://graph.instagram.com';
+      const grant = provider === 'threads' ? 'th_refresh_token' : 'ig_refresh_token';
+      const data = await fetchJSON(graphUrl(base, 'refresh_access_token', { grant_type: grant, access_token: unseal(c.token_cipher) }));
+      if (data.access_token) stmt('UPDATE connections SET token_cipher=?,expires_at=?,updated_at=? WHERE provider=?')
+        .run(seal(data.access_token), new Date(Date.now() + (data.expires_in || 5_184_000) * 1000).toISOString(), now(), provider);
+      addEvent('token_refreshed', provider);
+    } catch (e) { addEvent('token_refresh_error', `${provider}: ${e.message}`); }
+  }
+}
+
+async function scanThreads(keywords) {
+  const accessToken = tokenFor('threads');
+  let total = 0, duplicates = 0;
+  const interval = Math.max(10, Math.min(1440, Number(setting('scan_interval_minutes')) || 15));
+  const allowed = Math.min(20, Math.max(1, Math.floor(2000 / (1440 / interval))));
+  const queryPhrases = new Map();
+  for (const raw of keywords) {
+    const phrase = normalizeText(raw);
+    const query = searchToken(raw);
+    if (!phrase || !query) continue;
+    if (!queryPhrases.has(query)) queryPhrases.set(query, new Set());
+    queryPhrases.get(query).add(phrase);
+  }
+  const picked = [...queryPhrases.keys()].slice(0, allowed);
+  for (const query of picked) {
+    const result = await graphGet(THREADS_GRAPH, 'keyword_search', {
+      q: query, search_type: 'RECENT', limit: '50',
+      fields: 'id,text,permalink,timestamp,username'
+    }, accessToken);
+    for (const item of result.data || []) {
+      if (!item.id || !item.text) continue;
+      const text = normalizeText(item.text);
+      if (![...queryPhrases.get(query)].some(phrase => text.includes(phrase))) continue;
+      const inserted = addLead(item);
+      if (inserted.added) total++; else duplicates++;
+    }
+  }
+  addEvent('threads_scan', `Новых: ${total}; дублей: ${duplicates}`);
+  return { added: total, duplicates, searched: picked.length, capped: queryPhrases.size > picked.length };
+}
+
+async function draftReply(lead) {
+  const brief = setting('brand_brief');
+  if (!aiProviderStatus().configured) {
+    const qualification = extractQualification(lead.text, lead.created_at);
+    if (!qualification.need) return 'Здравствуйте! Подскажите, пожалуйста, что именно нужно сделать и какой результат вы ожидаете?';
+    if (!qualification.budget) return 'Здравствуйте! Подскажите, пожалуйста, какой бюджет вы рассматриваете для этой задачи?';
+    if (!qualification.timing) return 'Здравствуйте! К какому сроку нужен результат?';
+    if (/ролик|видео|монтаж|reels|shorts/i.test(lead.text)) return 'Здравствуйте! Подскажите, пожалуйста, хронометраж ролика и желаемый стиль монтажа — это поможет оценить задачу.';
+    return 'Здравствуйте! Вижу, что задача, бюджет и срок уже указаны. Какой результат будет для вас главным критерием?';
+  }
+  const prompt = `Составь короткий естественный ответ-комментарий на русском к посту Threads. Не утверждай, что видел профиль или знаешь бюджет, если это не написано. Если данных не хватает, задай один вежливый уточняющий вопрос. Без давления, спама и повторяющихся фраз. До 240 символов.\nКонтекст бренда: ${brief || 'профессиональный подрядчик'}\nПост: ${lead.text}`;
+  const out = await generateText(prompt, 120);
+  if (!out) throw new Error('ИИ не вернул текст ответа');
+  return out.trim().replace(/^"|"$/g, '').slice(0, 500);
+}
+
+async function autoReplyQualifiedLeads() {
+  if (setting('auto_reply') !== 'true' || !stmt('SELECT 1 FROM connections WHERE provider=?').get('threads')) return 0;
+  const cap = Math.max(1, Math.min(20, Number(setting('auto_reply_daily_cap')) || 5));
+  const since = new Date(Date.now() - 86400_000).toISOString();
+  const freshSince = new Date(Date.now() - 48 * 3600_000).toISOString();
+  let sent = Number(stmt("SELECT COUNT(*) n FROM leads WHERE platform='threads' AND status='replied' AND updated_at>=?").get(since)?.n || 0);
+  let thisRun = 0;
+  const candidates = stmt(`SELECT * FROM leads WHERE platform='threads' AND status='new' AND score>=75 AND created_at>=?
+    AND length(need)>0 AND length(budget)>0 AND length(timing)>0 ORDER BY score DESC,created_at DESC LIMIT 20`).all(freshSince);
+  for (const lead of candidates) {
+    if (sent >= cap || thisRun >= 3) break;
+    if (lead.username && stmt("SELECT 1 FROM leads WHERE platform='threads' AND status='replied' AND lower(username)=lower(?) AND updated_at>=? LIMIT 1").get(lead.username, since)) continue;
+    if (/медицин|лечени|диагноз|болезн|кредит|ипотек|долг|инвести|юрид|адвокат|преступлен|судеб|психолог|насили|дискримин|увольн|пособи/i.test(lead.text)) {
+      stmt("UPDATE leads SET status='needs_review',reason=reason || '; сложная тема — нужна проверка человеком',updated_at=? WHERE id=?").run(now(), lead.id);
+      continue;
+    }
+    try {
+      const reply = await draftReply(lead);
+      const sentPost = await createThreadsText(reply, lead.external_id);
+      stmt("UPDATE leads SET status='replied',reply_draft=?,sent_reply=?,updated_at=? WHERE id=?").run(reply, reply, now(), lead.id);
+      addEvent('auto_reply_sent', `@${lead.username || 'Threads user'}; reply ${sentPost.id}`);
+      sent++; thisRun++;
+    } catch (e) {
+      stmt("UPDATE leads SET status='needs_review',reason=reason || '; автоответ не отправлен — нужна проверка',updated_at=? WHERE id=?").run(now(), lead.id);
+      addEvent('auto_reply_error', `@${lead.username || lead.id}: ${e.message}`);
+    }
+  }
+  return thisRun;
+}
+
+async function createThreadsText(text, replyTo) {
+  if (Buffer.byteLength(text, 'utf8') > 500) throw new Error('Ответ длиннее лимита Threads — сократите до 500 UTF-8 байт.');
+  const token = tokenFor('threads');
+  const connection = stmt('SELECT user_id FROM connections WHERE provider=?').get('threads');
+  const container = await graphPost(THREADS_GRAPH, `${connection.user_id}/threads`, {
+    media_type: 'TEXT', text, auto_publish_text: 'true', ...(replyTo ? { reply_to_id: replyTo } : {})
+  }, token);
+  return { id: container.id, permalink: container.permalink || '' };
+}
+
+function saveInsight(provider, scope, externalId, metrics, contentId = '') {
+  stmt(`INSERT INTO insights(provider,scope,external_id,content_id,metrics,collected_at) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(provider,scope,external_id) DO UPDATE SET metrics=excluded.metrics,collected_at=excluded.collected_at,content_id=excluded.content_id`)
+    .run(provider, scope, String(externalId), contentId, JSON.stringify(metrics), now());
+}
+function metricsMap(data) {
+  const result = {};
+  for (const item of data || []) {
+    if (item.total_value?.value !== undefined) result[item.name] = item.total_value.value;
+    else if (item.link_total_values) result[item.name] = item.link_total_values.reduce((sum, x) => sum + Number(x.value || 0), 0);
+    else if (item.values) result[item.name] = item.values.reduce((sum, x) => sum + Number(x.value || 0), 0);
+  }
+  return result;
+}
+async function refreshInsights() {
+  const result = { threads: null, posts: 0, errors: [] };
+  if (!stmt('SELECT 1 FROM connections WHERE provider=?').get('threads')) throw new Error('Сначала подключите Threads аккаунт.');
+  const token = tokenFor('threads');
+  const account = stmt('SELECT user_id FROM connections WHERE provider=?').get('threads');
+  const until = Math.floor(Date.now() / 1000);
+  const since = until - 7 * 86400;
+  const profile = await graphGet(THREADS_GRAPH, `${account.user_id}/threads_insights`, {
+    metric: 'views,likes,replies,reposts,quotes,clicks', since: String(since), until: String(until)
+  }, token);
+  const follower = await graphGet(THREADS_GRAPH, `${account.user_id}/threads_insights`, { metric: 'followers_count' }, token);
+  result.threads = { ...metricsMap(profile.data), ...metricsMap(follower.data), period_days: 7 };
+  saveInsight('threads', 'account', account.user_id, result.threads);
+  const posts = stmt("SELECT id,external_id,metadata FROM content WHERE status='published'").all();
+  for (const post of posts) {
+    let ids = {}; try { ids = JSON.parse(post.external_id || '{}'); } catch {}
+    const external = ids.threads?.id || ids.threads;
+    if (!external) continue;
+    try {
+      const postInsights = await graphGet(THREADS_GRAPH, `${external}/insights`, { metric: 'views,likes,replies,reposts,quotes' }, token);
+      const values = metricsMap(postInsights.data); saveInsight('threads', 'post', external, values, post.id); result.posts++;
+    } catch (e) { result.errors.push(`${external}: ${e.message}`); }
+  }
+  addEvent('insights_refreshed', `${result.posts} Threads posts; ${result.errors.length} errors`);
+  return result;
+}
+
+async function publishContent(row, provider) {
+  const platforms = JSON.parse(row.platforms || '[]');
+  if (!platforms.includes(provider)) return { skipped: true };
+  const mediaUrl = row.media_url || (row.media_path && setting('public_media_base_url')
+    ? `${setting('public_media_base_url').replace(/\/$/, '')}/media/${encodeURIComponent(path.basename(row.media_path))}` : '');
+  if (provider === 'threads') {
+    const token = tokenFor('threads');
+    const c = stmt('SELECT user_id FROM connections WHERE provider=?').get('threads');
+    if (mediaUrl) {
+      const type = mediaUrl.match(/\.(mp4|mov|webm)(?:\?|$)/i) ? 'VIDEO' : 'IMAGE';
+      const container = await graphPost(THREADS_GRAPH, `${c.user_id}/threads`, { media_type: type, text: row.caption, [`${type.toLowerCase()}_url`]: mediaUrl, ...(row.ai_generated ? { is_made_with_ai: 'true' } : {}) }, token);
+      const publishAfter = Date.now() + 30_000;
+      if (type === 'VIDEO') {
+        let status = 'IN_PROGRESS';
+        for (let i = 0; i < 24; i++) {
+          const delay = Math.min(5000, Math.max(1000, publishAfter - Date.now()));
+          await new Promise(r => setTimeout(r, delay));
+          const check = await graphGet(THREADS_GRAPH, container.id, { fields: 'status,error_message' }, token);
+          status = check.status || 'FINISHED';
+          if (status === 'ERROR' || status === 'EXPIRED') throw new Error(`Threads video processing: ${check.error_message || status}`);
+          if (Date.now() >= publishAfter && status !== 'IN_PROGRESS') break;
+        }
+        if (status === 'IN_PROGRESS') throw new Error('Threads продолжает обрабатывать видео; попробуйте опубликовать ещё раз позже.');
+      } else await new Promise(r => setTimeout(r, Math.max(0, publishAfter - Date.now())));
+      const published = await graphPost(THREADS_GRAPH, `${c.user_id}/threads_publish`, { creation_id: container.id }, token);
+      return { id: published.id || container.id };
+    }
+    const text = row.caption || row.script || row.title;
+    const container = await graphPost(THREADS_GRAPH, `${c.user_id}/threads`, { media_type: 'TEXT', text, auto_publish_text: 'true', ...(row.ai_generated ? { is_made_with_ai: 'true' } : {}) }, token);
+    const result = container?.id ? container : await createThreadsText(text);
+    return { id: result.id };
+  }
+  if (provider === 'instagram') {
+    const token = tokenFor('instagram');
+    const c = stmt('SELECT user_id FROM connections WHERE provider=?').get('instagram');
+    if (!mediaUrl || !/^https:\/\//i.test(mediaUrl)) throw new Error('Для публикации в Instagram нужен публичный HTTPS URL видео/Reels. Укажите его в карточке контента или задайте публичный media base URL.');
+    const isVideo = /\.(mp4|mov|webm)(?:\?|$)/i.test(mediaUrl);
+    if (!isVideo) throw new Error('Сейчас Instagram публикация настроена для видео/Reels.');
+    const container = await graphPost(IG_GRAPH, `${c.user_id}/media`, { media_type: 'REELS', video_url: mediaUrl, caption: row.caption || '' }, token);
+    let status = 'IN_PROGRESS';
+    for (let i = 0; i < 12 && status === 'IN_PROGRESS'; i++) {
+      await new Promise(r => setTimeout(r, 5000));
+      const info = await graphGet(IG_GRAPH, container.id, { fields: 'status_code' }, token);
+      status = info.status_code;
+      if (status === 'ERROR' || status === 'EXPIRED') throw new Error(`Instagram media processing: ${status}`);
+    }
+    const published = await graphPost(IG_GRAPH, `${c.user_id}/media_publish`, { creation_id: container.id }, token);
+    return { id: published.id };
+  }
+  throw new Error(`Неизвестная платформа: ${provider}`);
+}
+
+async function publishSelected(row, platforms) {
+  let published = {}; try { published = JSON.parse(row.external_id || '{}'); } catch {}
+  for (const platform of platforms) {
+    if (published[platform]?.id || published[platform]) continue;
+    const result = await publishContent({ ...row, platforms: JSON.stringify(platforms) }, platform);
+    published[platform] = result;
+    stmt('UPDATE content SET external_id=?,updated_at=? WHERE id=?').run(JSON.stringify(published), now(), row.id);
+  }
+  return published;
+}
+
+async function runComfyPrompt(prompt, negativePrompt = '') {
+  const comfyUrl = setting('comfy_url').replace(/\/$/, '');
+  const flow = setting('comfy_workflow');
+  if (!flow) throw new Error('Импортируйте API workflow ComfyUI в разделе Контент.');
+    const workflow = JSON.parse(fs.readFileSync(path.join(WORKFLOW_DIR, flow), 'utf8'));
+  let promptText = JSON.stringify(workflow);
+  promptText = promptText.replaceAll('{{PROMPT}}', () => prompt).replaceAll('{{NEGATIVE_PROMPT}}', () => negativePrompt).replaceAll('{{SEED}}', String(crypto.randomInt(1, 2_000_000_000)));
+  const submitted = await fetchJSON(`${comfyUrl}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: JSON.parse(promptText), client_id: uuid() }) });
+  const id = submitted.prompt_id;
+  if (!id) throw new Error('ComfyUI не вернул prompt_id');
+  addEvent('comfy_queued', id);
+  for (let i = 0; i < 90; i++) {
+    await new Promise(r => setTimeout(r, 2000));
+    const history = await fetchJSON(`${comfyUrl}/history/${encodeURIComponent(id)}`);
+    const entry = history[id];
+    if (!entry?.outputs) continue;
+    const files = [];
+    for (const output of Object.values(entry.outputs)) for (const key of ['videos', 'gifs', 'images']) for (const f of (output[key] || [])) files.push(f);
+    if (!files.length) continue;
+    const f = files[0];
+    const view = new URL(`${comfyUrl}/view`);
+    view.searchParams.set('filename', f.filename); view.searchParams.set('subfolder', f.subfolder || ''); view.searchParams.set('type', f.type || 'output');
+    const response = await fetch(view, { signal: AbortSignal.timeout(90_000) });
+    if (!response.ok) throw new Error('Не удалось забрать output из ComfyUI');
+    const ext = path.extname(f.filename || '') || '.mp4';
+    const dest = path.join(MEDIA_DIR, `${id}${ext}`);
+    fs.writeFileSync(dest, Buffer.from(await response.arrayBuffer()));
+    addEvent('comfy_ready', path.basename(dest));
+    return { promptId: id, path: path.relative(ROOT, dest).replaceAll('\\', '/'), file: path.basename(dest) };
+  }
+  throw new Error('ComfyUI пока не завершил задачу. Проверьте очередь в ComfyUI и повторите проверку позже.');
+}
+
+async function generateScripts(concept, count = 3) {
+  const requested = Math.min(3, Math.max(1, Number(count) || 3));
+  const brand = setting('brand_brief') || 'экспертный спокойный тон';
+  const format = 'Каждая идея: title, hook (до 12 слов), script (вертикальный ролик 20–35 секунд, 4–6 коротких сцен с таймингами, кадрами и репликами), caption (до 450 символов), visual_prompt (визуальное описание для генератора видео), platforms (массив threads и/или instagram).';
+  const prompt = `Ты контент-редактор моушн-компании. Создай РОВНО ${requested} самостоятельных, заметно разных рекламных идей для вертикальных видео на русском языке. ${format} Будь лаконичен, чтобы уместить все идеи. Верни только JSON-массив ровно из ${requested} объектов, без вступления и пояснений. Не объединяй идеи в один объект. Не выдумывай факты; тон бренда: ${brand}. Исходная задача: ${concept}`;
+  const output = await generateText(prompt, 3200);
+  if (!output) throw new Error('ИИ не вернул сценарий');
+  let rows = scriptRowsFromOutput(output);
+  if (!rows.length) throw new Error('ИИ вернул сценарий в неожиданном формате. Попробуйте ещё раз.');
+  if (rows.length < requested) {
+    const remaining = requested - rows.length;
+    const existing = rows.map((row, i) => `${i + 1}. ${modelText(row.title) || modelText(row.script).slice(0, 180)}`).join('\n');
+    const followup = `Создай ровно ${remaining} ДОПОЛНИТЕЛЬНЫХ, самостоятельных рекламных идей для вертикальных роликов для моушн-компании. ${format} Коротко и предметно. Верни только JSON-массив ровно из ${remaining} объектов. Не повторяй и не перефразируй уже созданные идеи:\n${existing}\nБриф: ${brand}\nЗадача: ${concept}`;
+    try { rows = rows.concat(scriptRowsFromOutput(await generateText(followup, 2200))); } catch {}
+  }
+  return rows.slice(0, requested).map((item, index) => {
+    const row = typeof item === 'string' ? { script: item } : item;
+    const platforms = Array.isArray(row.platforms) ? row.platforms.filter(value => ['threads', 'instagram'].includes(String(value).toLowerCase())) : [];
+    return {
+      title: modelText(row.title) || `Идея ${index + 1}`,
+      hook: modelText(row.hook),
+      script: modelText(row.script || row.scenes || row.storyboard),
+      caption: modelText(row.caption || row.post_text),
+      visual_prompt: modelText(row.visual_prompt),
+      platforms: platforms.length ? [...new Set(platforms.map(value => String(value).toLowerCase()))] : ['threads']
+    };
+  });
+}
+
+function scriptRowsFromOutput(output) {
+  const parsed = parseModelJson(output);
+  const rows = Array.isArray(parsed) ? parsed : (parsed?.ideas || parsed?.variations || parsed?.items || parsed?.scenarios || [parsed]);
+  return Array.isArray(rows) ? rows.filter(item => item && (typeof item === 'object' || typeof item === 'string')) : [];
+}
+
+function modelText(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) return value.map((item, index) => {
+    const text = modelText(item);
+    return text ? `${index + 1}. ${text}` : '';
+  }).filter(Boolean).join('\n');
+  if (typeof value === 'object') return Object.entries(value).map(([key, item]) => {
+    const text = modelText(item);
+    return text ? `${key}: ${text}` : '';
+  }).filter(Boolean).join('\n');
+  return '';
+}
+
+function parseModelJson(text) {
+  const clean = String(text).trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  try { return JSON.parse(clean); } catch {}
+  for (let start = 0; start < clean.length; start++) {
+    if (clean[start] !== '[' && clean[start] !== '{') continue;
+    const stack = [];
+    let quoted = false, escaped = false;
+    for (let end = start; end < clean.length; end++) {
+      const char = clean[end];
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') quoted = false;
+        continue;
+      }
+      if (char === '"') { quoted = true; continue; }
+      if (char === '[' || char === '{') stack.push(char);
+      else if (char === ']' || char === '}') {
+        const opening = stack.pop();
+        if (!opening || (opening === '[' && char !== ']') || (opening === '{' && char !== '}')) break;
+        if (!stack.length) {
+          try { return JSON.parse(clean.slice(start, end + 1)); } catch { break; }
+        }
+      }
+    }
+  }
+  throw new Error('ИИ вернул сценарии в неожиданном формате. Повторите генерацию.');
+}
+
+async function renderVideo(inputPaths, outputName) {
+  const ffmpeg = setting('ffmpeg_path') || 'ffmpeg';
+  const output = path.join(MEDIA_DIR, outputName);
+  const args = ['-y'];
+  for (const item of inputPaths) {
+    const absolute = path.resolve(MEDIA_DIR, item);
+    if (!absolute.startsWith(path.resolve(MEDIA_DIR) + path.sep) || !fs.existsSync(absolute)) throw new Error('Не найден загруженный медиафайл');
+    const ext = path.extname(absolute).toLowerCase();
+    if (['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) args.push('-loop', '1', '-t', '5', '-i', absolute);
+    else args.push('-i', absolute);
+  }
+  const filters = inputPaths.map((_, i) => `[${i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v${i}]`).join(';');
+  const concat = inputPaths.map((_, i) => `[v${i}]`).join('') + `concat=n=${inputPaths.length}:v=1:a=0[outv]`;
+  args.push('-filter_complex', `${filters};${concat}`, '-map', '[outv]', '-c:v', 'libx264', '-preset', 'veryfast', '-movflags', '+faststart', output);
+  await execFileAsync(ffmpeg, args, { timeout: 240_000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+  return path.relative(ROOT, output).replaceAll('\\', '/');
+}
+
+/**
+ * Парсит структурированный сценарий (JSON из ИИ) и строит FFmpeg filter_complex
+ * для вертикального ролика 1080x1920 с титрами по сценам.
+ * Ожидаемый формат script (строка или объект):
+ * {
+ *   scenes: [
+ *     { start: 0, end: 3, text: "Товар в клик за 5 сек", visual: "phone_screen" },
+ *     { start: 3, end: 7, text: "Никаких форм", visual: "checkbox_animation" },
+ *     ...
+ *   ]
+ * }
+ * Или строка с разметкой: "Сцена 1 (0-3с): Текст ... | Визуал: ..."
+ */
+function parseScriptToScenes(script) {
+  if (!script) return [];
+  // Если уже объект/массив
+  if (typeof script === 'object') {
+    if (Array.isArray(script)) return script;
+    if (Array.isArray(script.scenes)) return script.scenes;
+    if (Array.isArray(script.scenes)) return script.scenes;
+  }
+  // Парсинг текстового формата
+  const scenes = [];
+  const lines = String(script).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    // Формат: "Сцена 1 (0-3с): Текст ... | Визуал: ..."
+    const m = line.match(/(?:сцена\s*\d+\s*)?[\(\[](\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*[сc]?[\)\]]\s*:\s*([^|]+)(?:\s*\|\s*визуал\s*:\s*(.+))?/i);
+    if (m) {
+      scenes.push({
+        start: parseFloat(m[1]),
+        end: parseFloat(m[2]),
+        text: m[3].trim(),
+        visual: m[4]?.trim() || ''
+      });
+      continue;
+    }
+    // Альтернативный: "0-3: Текст"
+    const m2 = line.match(/^(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*:\s*(.+)$/);
+    if (m2) {
+      scenes.push({
+        start: parseFloat(m2[1]),
+        end: parseFloat(m2[2]),
+        text: m2[3].trim(),
+        visual: ''
+      });
+    }
+  }
+  // Фоллбек: если ничего не распарсилось — одна сцена на весь текст
+  if (!scenes.length && typeof script === 'string') {
+    scenes.push({ start: 0, end: 30, text: script.slice(0, 500), visual: '' });
+  }
+  return scenes;
+}
+
+function buildDrawTextFilter(text, start, end, opts = {}) {
+  const {
+    fontSize = 72,
+    fontColor = 'white',
+    boxColor = '0x000000AA',
+    x = '(w-text_w)/2',
+    y = '(h-text_h)/2',
+    fontFile = ''
+  } = opts;
+  const enable = `enable='between(t,${start},${end})'`;
+  const font = fontFile ? `fontfile='${fontFile.replace(/'/g, "\\'")}'` : '';
+  const box = `box=1:boxcolor=${boxColor}:boxborderw=24`;
+  const escText = String(text).replace(/'/g, "\\'").replace(/:/g, "\\:");
+  return `drawtext=${font}${font ? ':' : ''}text='${escText}':fontsize=${fontSize}:fontcolor=${fontColor}:${box}:x=${x}:y=${y}:${enable}`;
+}
+
+async function renderScriptToVideo(script, outputName, brandAssets = {}) {
+  const ffmpeg = setting('ffmpeg_path') || 'ffmpeg';
+  const output = path.join(MEDIA_DIR, outputName);
+  const scenes = parseScriptToScenes(script);
+  if (!scenes.length) throw new Error('Сценарий пуст или не распознан');
+
+  // Фон: градиент или цвет (без внешних файлов)
+  const bgColor = brandAssets.bgColor || '#0A0A0F';
+  const bgGrad = brandAssets.bgGradient || 'color=0x0A0A0F:size=1080x1920:rate=30';
+
+  const args = ['-y', '-f', 'lavfi', '-i', bgGrad];
+  const filterParts = [];
+  let lastLabel = '0:v';
+
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const dur = Math.max(0.5, sc.end - sc.start);
+    const label = `v${i}`;
+    // Текст сцены
+    const fontFile = brandAssets.fontPath || '';
+    const drawText = buildDrawTextFilter(sc.text, 0, dur, {
+      fontSize: brandAssets.fontSize || 72,
+      fontColor: brandAssets.fontColor || 'white',
+      boxColor: brandAssets.boxColor || '0x000000CC',
+      fontFile
+    });
+    filterParts.push(`[${lastLabel}]trim=duration=${dur},setpts=PTS-STARTPTS,${drawText}[${label}]`);
+    lastLabel = label;
+  }
+
+  // Конкатенация всех сцен
+  const concatInputs = scenes.map((_, i) => `[v${i}]`).join('');
+  filterParts.push(`${concatInputs}concat=n=${scenes.length}:v=1:a=0[outv]`);
+
+  args.push('-filter_complex', filterParts.join(';'));
+  args.push('-map', '[outv]', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-r', '30', output);
+
+  await execFileAsync(ffmpeg, args, { timeout: 300_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+  return path.relative(ROOT, output).replaceAll('\\', '/');
+}
+
+function json(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+  res.end(body);
+}
+async function readBody(req, cap = 40 * 1024 * 1024) {
+  const chunks = []; let size = 0;
+  for await (const chunk of req) { size += chunk.length; if (size > cap) throw new Error('Файл слишком большой'); chunks.push(chunk); }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  return raw ? JSON.parse(raw) : {};
+}
+function redirect(res, pathName) { res.writeHead(302, { location: pathName }); res.end(); }
+function oauthReturn(status) { return new URL(`/?oauth=${encodeURIComponent(status)}`, APP_URL).toString(); }
+function cleanContent(row) { return { ...row, platforms: JSON.parse(row.platforms || '[]'), metadata: JSON.parse(row.metadata || '{}') }; }
+function contentRow(id) { const r = stmt('SELECT * FROM content WHERE id=?').get(id); if (!r) throw new Error('Карточка контента не найдена'); return r; }
+
+async function api(req, res, url) {
+  const route = url.pathname;
+  if (req.method === 'GET' && route === '/health') {
+    return json(res, 200, { ok: true, timestamp: new Date().toISOString(), uptime: process.uptime() });
+  }
+  if (req.method === 'GET' && route === '/api/bootstrap') {
+    const settingObj = Object.fromEntries(stmt('SELECT key,value FROM settings').all().map(r => [r.key, r.value]));
+    const leadRows = stmt('SELECT * FROM leads ORDER BY CASE status WHEN \'new\' THEN 0 WHEN \'needs_review\' THEN 1 ELSE 2 END,score DESC,created_at DESC LIMIT 200').all();
+    const contentRows = stmt('SELECT * FROM content ORDER BY updated_at DESC LIMIT 100').all().map(cleanContent);
+    const counts = stmt("SELECT COUNT(*) total, SUM(CASE WHEN status IN ('new','needs_review','draft_reply') THEN 1 ELSE 0 END) open, SUM(CASE WHEN status='replied' THEN 1 ELSE 0 END) replied FROM leads").get();
+    const events = stmt('SELECT * FROM events ORDER BY id DESC LIMIT 8').all();
+    const insightRows = stmt('SELECT * FROM insights ORDER BY collected_at DESC').all().map(x => ({ ...x, metrics: JSON.parse(x.metrics) }));
+    return json(res, 200, { settings: settingObj, threads: publicConnection('threads'), instagram: publicConnection('instagram'), leads: leadRows, content: contentRows, counts, events, insights: insightRows, callbacks: { threads: THREADS_REDIRECT, instagram: IG_REDIRECT }, integrations: { ai: aiProviderStatus(), comfy: setting('comfy_url'), ffmpeg: setting('ffmpeg_path') } });
+  }
+  if (req.method === 'POST' && route === '/api/settings') { saveSettings(await readBody(req)); addEvent('settings_updated'); return json(res, 200, { ok: true }); }
+  if (req.method === 'POST' && route === '/api/telegram/test') {
+    await sendTelegram('🧪 <b>Тестовое сообщение от Studio Signal</b>\nБот подключен и работает!');
+    return json(res, 200, { ok: true });
+  }
+  if (req.method === 'GET' && route === '/api/auth/threads') {
+    if (!process.env.THREADS_APP_ID) throw new Error('Сначала укажите THREADS_APP_ID и THREADS_APP_SECRET в .env');
+    const state = crypto.randomBytes(24).toString('base64url');
+    oauthStates.set(state, { provider: 'threads', expires: Date.now() + 10 * 60_000 });
+    const auth = new URL('https://threads.com/oauth/authorize');
+    auth.search = paramsForm({ client_id: process.env.THREADS_APP_ID, redirect_uri: THREADS_REDIRECT, scope: 'threads_basic,threads_keyword_search,threads_manage_replies,threads_content_publish,threads_manage_insights', response_type: 'code', state });
+    return redirect(res, auth.toString());
+  }
+  if (req.method === 'GET' && route === '/api/auth/instagram') {
+    if (!process.env.INSTAGRAM_APP_ID) throw new Error('Сначала укажите INSTAGRAM_APP_ID и INSTAGRAM_APP_SECRET в .env');
+    const state = crypto.randomBytes(24).toString('base64url'); oauthStates.set(state, { provider: 'instagram', expires: Date.now() + 10 * 60_000 });
+    const auth = new URL('https://www.instagram.com/oauth/authorize');
+    auth.search = paramsForm({ client_id: process.env.INSTAGRAM_APP_ID, redirect_uri: IG_REDIRECT, scope: 'instagram_business_basic,instagram_business_content_publish,instagram_business_manage_insights', response_type: 'code', state, enable_fb_login: '0', force_authentication: '1' });
+    return redirect(res, auth.toString());
+  }
+  if (req.method === 'POST' && route === '/api/auth/disconnect') { const { provider } = await readBody(req); stmt('DELETE FROM connections WHERE provider=?').run(provider); addEvent('disconnected', provider); return json(res, 200, { ok: true }); }
+  if (req.method === 'POST' && route === '/api/threads/scan') {
+    const body = await readBody(req); const keywords = body.keywords || setting('keywords').split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+    const result = await scanThreads(keywords);
+    result.autoReplies = await autoReplyQualifiedLeads();
+    return json(res, 200, result);
+  }
+  if (req.method === 'POST' && route === '/api/analytics/refresh') return json(res, 200, await refreshInsights());
+  if (req.method === 'POST' && route === '/api/leads/import') {
+    const body = await readBody(req); const result = addLead({ id: `manual-${uuid()}`, text: body.text || '', username: body.username || 'sample', permalink: body.permalink || '', timestamp: body.timestamp || now() }, 'manual');
+    return json(res, 201, result);
+  }
+  if (req.method === 'POST' && route === '/api/leads/draft') {
+    const { id } = await readBody(req); const lead = stmt('SELECT * FROM leads WHERE id=?').get(id); if (!lead) throw new Error('Лид не найден');
+    const reply = await draftReply(lead); stmt("UPDATE leads SET reply_draft=?,status='draft_reply',updated_at=? WHERE id=?").run(reply, now(), id); addEvent('reply_drafted', lead.username);
+    return json(res, 200, { reply });
+  }
+  if (req.method === 'POST' && route === '/api/leads/update') {
+    const b = await readBody(req); stmt('UPDATE leads SET status=?,need=?,budget=?,timing=?,outcome=?,updated_at=? WHERE id=?').run(b.status, b.need || '', b.budget || '', b.timing || '', b.outcome || '', now(), b.id); return json(res, 200, { ok: true });
+  }
+  if (req.method === 'POST' && route === '/api/leads/send') {
+    const { id, reply } = await readBody(req); const lead = stmt('SELECT * FROM leads WHERE id=?').get(id); if (!lead) throw new Error('Лид не найден');
+    if (!reply?.trim()) throw new Error('Сначала подготовьте и проверьте текст ответа');
+    if (lead.platform !== 'threads') throw new Error('Отправка поддержана для лидов Threads');
+    const sent = await createThreadsText(reply.trim(), lead.external_id);
+    stmt("UPDATE leads SET status='replied',sent_reply=?,updated_at=? WHERE id=?").run(reply.trim(), now(), id);
+    addEvent('reply_sent', `@${lead.username || 'пользователь'}; id ${sent.id}`);
+    return json(res, 200, { ok: true, id: sent.id });
+  }
+  if (req.method === 'POST' && route === '/api/ai/scripts') {
+    const { concept, count } = await readBody(req); if (!concept?.trim()) throw new Error('Напишите идею ролика');
+    const items = await generateScripts(concept, count || 3);
+    const created = [];
+    for (const item of items.slice(0, 3)) {
+      const id = uuid(); const stamp = now(); const title = String(item.title || 'Новый ролик').slice(0, 150);
+      stmt(`INSERT INTO content(id,title,concept,script,caption,hook,platforms,status,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,'draft',?,?)`).run(id, title, concept, item.script || '', item.caption || '', item.hook || '', JSON.stringify(item.platforms || ['threads']), stamp, stamp);
+      created.push({ id, ...item });
+    }
+    addEvent('scripts_generated', `${created.length} сценария(ев)`); return json(res, 201, { items: created });
+  }
+  if (req.method === 'POST' && route === '/api/content/create') {
+    const b = await readBody(req); const id = uuid(); const stamp = now();
+    stmt(`INSERT INTO content(id,title,concept,script,caption,hook,platforms,status,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,'draft',?,?)`).run(id, b.title || 'Новая идея', '', '', '', '', JSON.stringify(['threads']), stamp, stamp);
+    return json(res, 201, { id });
+  }
+  if (req.method === 'POST' && route === '/api/content/update') {
+    const b = await readBody(req); const platforms = Array.isArray(b.platforms) ? b.platforms : ['threads'];
+    stmt('UPDATE content SET title=?,concept=?,script=?,caption=?,hook=?,media_url=?,platforms=?,ai_generated=?,updated_at=? WHERE id=?')
+      .run(b.title || '', b.concept || '', b.script || '', b.caption || '', b.hook || '', b.media_url || '', JSON.stringify(platforms), b.ai_generated ? 1 : 0, now(), b.id);
+    return json(res, 200, { ok: true });
+  }
+  if (req.method === 'POST' && route === '/api/content/approve') {
+    const { id } = await readBody(req); stmt("UPDATE content SET status='approved',updated_at=? WHERE id=?").run(now(), id); addEvent('content_approved', id); return json(res, 200, { ok: true });
+  }
+  if (req.method === 'POST' && route === '/api/content/upload') {
+    const b = await readBody(req); if (!b.name || !b.data) throw new Error('Не передан файл');
+    const name = path.basename(String(b.name)).replace(/[^\p{L}\p{N}._-]/gu, '_').slice(-100);
+    const ext = path.extname(name).toLowerCase();
+    if (!['.mp4','.mov','.webm','.jpg','.jpeg','.png','.webp'].includes(ext)) throw new Error('Этот формат файла не поддерживается');
+    const buffer = Buffer.from(String(b.data).replace(/^data:[^,]*;base64,/, ''), 'base64');
+    if (buffer.length > 28 * 1024 * 1024) throw new Error('Локальная загрузка ограничена 28 МБ');
+    const filename = `${uuid()}${ext}`; fs.writeFileSync(path.join(MEDIA_DIR, filename), buffer, { flag: 'wx' });
+    return json(res, 201, { filename, size: buffer.length });
+  }
+  if (req.method === 'POST' && route === '/api/content/render') {
+    const b = await readBody(req); if (!b.assets?.length) throw new Error('Загрузите как минимум один файл');
+    const filename = `render-${uuid()}.mp4`; const mediaPath = await renderVideo(b.assets, filename);
+    if (b.id) stmt('UPDATE content SET media_path=?,updated_at=? WHERE id=?').run(mediaPath, now(), b.id);
+    addEvent('video_rendered', filename); return json(res, 200, { media_path: mediaPath, filename });
+  }
+  if (req.method === 'POST' && route === '/api/content/comfy') {
+    const b = await readBody(req); if (!b.id) throw new Error('Сначала сохраните карточку');
+    const row = contentRow(b.id); const result = await runComfyPrompt(`${row.hook}\n${row.concept}\n${row.script}`, 'low quality, watermark, distorted text');
+    stmt('UPDATE content SET media_path=?,ai_generated=1,updated_at=? WHERE id=?').run(result.path, now(), b.id);
+    return json(res, 200, result);
+  }
+  if (req.method === 'POST' && route === '/api/content/render-script') {
+    const b = await readBody(req); if (!b.id) throw new Error('Сначала сохраните карточку');
+    const row = contentRow(b.id);
+    if (!row.script?.trim()) throw new Error('В карточке нет сценария для рендера');
+    const brand = {
+      bgColor: setting('brand_bg_color') || '#0A0A0F',
+      bgGradient: setting('brand_bg_gradient') || '',
+      fontPath: setting('brand_font_path') || '',
+      fontSize: Number(setting('brand_font_size') || 72),
+      fontColor: setting('brand_font_color') || 'white',
+      boxColor: setting('brand_box_color') || '0x000000CC'
+    };
+    const filename = `script-${uuid()}.mp4`;
+    const mediaPath = await renderScriptToVideo(row.script, filename, brand);
+    stmt('UPDATE content SET media_path=?,ai_generated=1,updated_at=? WHERE id=?').run(mediaPath, now(), b.id);
+    addEvent('video_rendered', filename);
+    return json(res, 200, { media_path: mediaPath, filename });
+  }
+  if (req.method === 'POST' && route === '/api/content/schedule') {
+    const b = await readBody(req); const date = new Date(b.scheduled_at); if (!Number.isFinite(date.getTime()) || date.getTime() < Date.now() + 30_000) throw new Error('Выберите время публикации позже чем через 30 секунд');
+    const current = contentRow(b.id); if (!['approved', 'scheduled'].includes(current.status)) throw new Error('Сначала проверьте и одобрите этот материал');
+    const platforms = Array.isArray(b.platforms) ? b.platforms : [];
+    if (!platforms.length) throw new Error('Выберите хотя бы одну платформу');
+    stmt("UPDATE content SET status='scheduled',scheduled_at=?,platforms=?,updated_at=? WHERE id=?").run(date.toISOString(), JSON.stringify(platforms), now(), b.id);
+    return json(res, 200, { ok: true });
+  }
+  if (req.method === 'POST' && route === '/api/content/publish') {
+    const { id, platforms } = await readBody(req); const row = contentRow(id); const chosen = Array.isArray(platforms) && platforms.length ? platforms : JSON.parse(row.platforms || '[]');
+    if (!['approved', 'scheduled', 'failed'].includes(row.status)) throw new Error('Сначала проверьте и одобрите этот материал');
+    if (!chosen.length) throw new Error('Сначала выберите платформы');
+    const results = await publishSelected(row, chosen);
+    stmt("UPDATE content SET status='published',published_at=?,updated_at=? WHERE id=?").run(now(), now(), id);
+    addEvent('content_published', `${row.title} → ${chosen.join(', ')}`);
+    return json(res, 200, { results });
+  }
+  if (req.method === 'POST' && route === '/api/content/delete') { const { id } = await readBody(req); stmt('DELETE FROM content WHERE id=?').run(id); return json(res, 200, { ok: true }); }
+  if (req.method === 'POST' && route === '/api/workflow/import') {
+    const b = await readBody(req); let flow;
+    if (b.workflow) flow = b.workflow;
+    else if (b.data) flow = JSON.parse(Buffer.from(b.data.replace(/^data:[^,]*;base64,/, ''), 'base64').toString('utf8'));
+    if (!flow || typeof flow !== 'object' || Array.isArray(flow)) throw new Error('Неверный API workflow JSON');
+    const filename = 'workflow.json'; fs.writeFileSync(path.join(WORKFLOW_DIR, filename), JSON.stringify(flow), { flag: 'w' });
+    saveSettings({ comfy_workflow: filename }); return json(res, 200, { ok: true, filename });
+  }
+  if (req.method === 'GET' && route.startsWith('/media/')) {
+    const file = path.resolve(MEDIA_DIR, path.basename(route.slice('/media/'.length)));
+    if (!file.startsWith(path.resolve(MEDIA_DIR) + path.sep) || !fs.existsSync(file)) return json(res, 404, { error: 'Файл не найден' });
+    const types = { '.mp4':'video/mp4','.mov':'video/quicktime','.webm':'video/webm','.jpg':'image/jpeg','.jpeg':'image/jpeg','.png':'image/png','.webp':'image/webp' };
+    res.writeHead(200, { 'content-type': types[path.extname(file).toLowerCase()] || 'application/octet-stream', 'content-length': fs.statSync(file).size, 'cache-control': 'no-store' }); fs.createReadStream(file).pipe(res); return;
+  }
+  return json(res, 404, { error: 'Маршрут не найден' });
+}
+
+async function scheduledWorker() {
+  try {
+    const rows = stmt("SELECT * FROM content WHERE status='scheduled' AND scheduled_at<=?").all(now());
+    for (const row of rows) {
+      try {
+        const platforms = JSON.parse(row.platforms || '[]');
+        await publishSelected(row, platforms);
+        stmt("UPDATE content SET status='published',published_at=?,updated_at=? WHERE id=?").run(now(), now(), row.id);
+        addEvent('content_published', `${row.title} → ${platforms.join(', ')}`);
+      } catch (e) { stmt("UPDATE content SET status='failed',metadata=?,updated_at=? WHERE id=?").run(JSON.stringify({ error: e.message }), now(), row.id); addEvent('publish_error', `${row.title}: ${e.message}`); }
+    }
+  } catch (e) { addEvent('worker_error', e.message); }
+}
+setInterval(() => { void scheduledWorker(); void refreshLongLivedTokens(); }, 60_000).unref();
+let lastAutoScan = 0;
+setInterval(() => {
+  const interval = Math.max(10, Math.min(1440, Number(setting('scan_interval_minutes')) || 15)) * 60_000;
+  if (setting('auto_scan') !== 'true' || Date.now() - lastAutoScan < interval || !stmt('SELECT 1 FROM connections WHERE provider=?').get('threads')) return;
+  lastAutoScan = Date.now();
+  void scanThreads(setting('keywords').split(/\r?\n/).map(x => x.trim()).filter(Boolean))
+    .then(result => {
+      const msg = `✅ <b>Авто-скан завершён</b>\nНовых лидов: ${result.added}\nДублей: ${result.duplicates}\nПросканировано фраз: ${result.searched}`;
+      sendTelegram(msg);
+      return autoReplyQualifiedLeads();
+    })
+    .then(autoReplies => {
+      if (autoReplies > 0) sendTelegram(`📤 <b>Автоответов отправлено:</b> ${autoReplies}`);
+    })
+    .catch(e => {
+      addEvent('auto_scan_error', e.message);
+      sendTelegram(`❌ <b>Ошибка авто-скана:</b> ${e.message}`);
+    });
+}, 60_000).unref();
+
+/** Недельный генератор контента: Пн/Ср/Пт в 10:00 локального времени */
+let lastWeeklyGen = 0;
+setInterval(() => {
+  const now = new Date();
+  const day = now.getDay(); // 0=Вс, 1=Пн, 3=Ср, 5=Пт
+  const hour = now.getHours();
+  const minute = now.getMinutes();
+  const isTargetDay = [1, 3, 5].includes(day);
+  const isTargetTime = hour === 10 && minute < 5; // окно 10:00-10:04
+  const key = `${now.toISOString().slice(0, 10)}-${day}`;
+  if (!isTargetDay || !isTargetTime || lastWeeklyGen === key) return;
+  if (setting('auto_weekly_content') !== 'true') return;
+  if (!stmt('SELECT 1 FROM connections WHERE provider=?').get('threads')) return;
+  lastWeeklyGen = key;
+  const concept = setting('weekly_concept') || 'Рекламный ролик для моушн-студии: быстро, качественно, под ключ';
+  void generateScripts(concept, 3)
+    .then(items => {
+      const stamp = new Date().toISOString();
+      for (const item of items.slice(0, 3)) {
+        const id = uuid();
+        const title = String(item.title || 'Новый ролик').slice(0, 150);
+        stmt(`INSERT INTO content(id,title,concept,script,caption,hook,platforms,status,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,'draft',?,?)`).run(id, title, concept, item.script || '', item.caption || '', item.hook || '', JSON.stringify(item.platforms || ['threads']), stamp, stamp);
+      }
+      addEvent('weekly_content_generated', `${items.length} сценариев создано`);
+      // Авто-рендер и одобрение (отключено до утверждения шаблона)
+      /*
+      return Promise.all(items.slice(0, 3).map(async (item, idx) => {
+        const id = stmt('SELECT id FROM content WHERE concept=? AND script=? ORDER BY created_at DESC LIMIT 1').get(concept, item.script || '')?.id;
+        if (!id) return;
+        try {
+          const brand = {
+            bgColor: setting('brand_bg_color') || '#0A0A0F',
+            bgGradient: setting('brand_bg_gradient') || '',
+            fontPath: setting('brand_font_path') || '',
+            fontSize: Number(setting('brand_font_size') || 72),
+            fontColor: setting('brand_font_color') || 'white',
+            boxColor: setting('brand_box_color') || '0x000000CC'
+          };
+          const filename = `weekly-${uuid()}.mp4`;
+          const mediaPath = await renderScriptToVideo(item.script || '', filename, brand);
+          stmt('UPDATE content SET media_path=?,ai_generated=1,status=\'approved\',updated_at=? WHERE id=?').run(mediaPath, new Date().toISOString(), id);
+          addEvent('weekly_video_rendered', filename);
+        } catch (e) {
+          addEvent('weekly_render_error', e.message);
+        }
+      }));
+      */
+    })
+    .catch(e => addEvent('weekly_gen_error', e.message));
+}, 60_000).unref();
+
+const mime = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.svg':'image/svg+xml','.json':'application/json; charset=utf-8' };
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    if (url.pathname === '/oauth/threads/callback' && req.method === 'GET') {
+      const state = url.searchParams.get('state'); const record = oauthStates.get(state); oauthStates.delete(state);
+      if (!record || record.provider !== 'threads' || record.expires < Date.now()) return redirect(res, oauthReturn('threads_error'));
+      if (url.searchParams.get('error')) return redirect(res, oauthReturn('threads_denied'));
+      await exchangeThreads(url.searchParams.get('code')); return redirect(res, oauthReturn('threads_ok'));
+    }
+    if (url.pathname === '/oauth/instagram/callback' && req.method === 'GET') {
+      const state = url.searchParams.get('state'); const record = oauthStates.get(state); oauthStates.delete(state);
+      if (!record || record.provider !== 'instagram' || record.expires < Date.now()) return redirect(res, oauthReturn('instagram_error'));
+      if (url.searchParams.get('error')) return redirect(res, oauthReturn('instagram_denied'));
+      await exchangeInstagram(url.searchParams.get('code')); return redirect(res, oauthReturn('instagram_ok'));
+    }
+    if (url.pathname.startsWith('/media/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const file = path.resolve(MEDIA_DIR, path.basename(decodeURIComponent(url.pathname.slice('/media/'.length))));
+      if (!file.startsWith(path.resolve(MEDIA_DIR) + path.sep) || !fs.existsSync(file)) { res.writeHead(404); res.end(); return; }
+      const types = { '.mp4':'video/mp4','.mov':'video/quicktime','.webm':'video/webm','.jpg':'image/jpeg','.jpeg':'image/jpeg','.png':'image/png','.webp':'image/webp' };
+      res.writeHead(200, { 'content-type': types[path.extname(file).toLowerCase()] || 'application/octet-stream', 'content-length': fs.statSync(file).size, 'cache-control': 'no-store' });
+      if (req.method === 'HEAD') return res.end();
+      fs.createReadStream(file).pipe(res); return;
+    }
+    if (url.pathname === '/health' && req.method === 'GET') {
+      return json(res, 200, { ok: true, timestamp: new Date().toISOString(), uptime: process.uptime() });
+    }
+    if (url.pathname.startsWith('/api/')) {
+      if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return json(res, 403, { error: 'Origin не разрешён' });
+      return await api(req, res, url);
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'Метод не поддерживается' });
+    const requested = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname);
+    const file = path.resolve(ROOT, 'public', `.${requested}`);
+    if (!file.startsWith(path.resolve(ROOT, 'public') + path.sep) || !fs.existsSync(file)) { res.writeHead(404); res.end('Not found'); return; }
+    res.writeHead(200, { 'content-type': mime[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(file).pipe(res);
+  } catch (error) {
+    addEvent('error', error.message);
+    if (res.headersSent) { res.end(); return; }
+    const isApi = req.url?.startsWith('/api/');
+    if (isApi) return json(res, 400, { error: error.message });
+    redirect(res, oauthReturn('error'));
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`Studio Signal ready at ${APP_URL}`);
+  console.log('Локальная панель привязана к 127.0.0.1. Настройте .env перед подключением аккаунтов.');
+});
+

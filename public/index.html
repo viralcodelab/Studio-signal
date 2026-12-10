@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#eef2f8" />
+    <title>Studio Signal — Threads & content</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" id="sidebar">
+        <a class="brand" href="#overview" aria-label="Studio Signal — на главную">
+          <span class="brand-mark"><span></span><span></span><span></span></span>
+          <span><b>studio signal</b><small>social workspace</small></span>
+        </a>
+        <div class="workspace-switch"><span class="workspace-avatar">S</span><span><b>Рабочее пространство</b><small>Локальный проект</small></span><span class="chevron">⌄</span></div>
+        <div class="nav-caption">РАБОЧАЯ ОБЛАСТЬ</div>
+        <nav class="main-nav" aria-label="Основная навигация">
+          <a href="#overview" data-view="overview" class="nav-item active"><span class="nav-icon">◫</span>Обзор</a>
+          <a href="#leads" data-view="leads" class="nav-item"><span class="nav-icon">◎</span>Лиды <span class="nav-count" id="nav-leads-count">0</span></a>
+          <a href="#content" data-view="content" class="nav-item"><span class="nav-icon">▣</span>Контент</a>
+          <a href="#analytics" data-view="analytics" class="nav-item"><span class="nav-icon">↗</span>Аналитика</a>
+        </nav>
+        <div class="nav-caption nav-caption-settings">НАСТРОЙКИ</div>
+        <nav class="main-nav"><a href="#settings" data-view="settings" class="nav-item"><span class="nav-icon">⚙</span>Интеграции</a></nav>
+        <div class="sidebar-bottom">
+          <div class="connection-mini" id="connection-mini"><span class="connection-dot"></span><span>Аккаунты не подключены</span></div>
+          <div class="profile-row"><div class="profile-avatar">W</div><div><b>Локальная сессия</b><small>Панель оператора</small></div><button class="icon-button" aria-label="Меню профиля">···</button></div>
+        </div>
+      </aside>
+
+      <main class="main-area">
+        <header class="topbar">
+          <button class="mobile-menu" id="mobile-menu" aria-label="Открыть меню"><span></span><span></span></button>
+          <div class="breadcrumb"><span>Рабочая область</span><b>/</b><strong id="top-title">Обзор</strong></div>
+          <div class="topbar-actions"><div class="live-state"><span></span>Локально</div><button class="help-button" data-nav="settings">Настроить подключения <span>↗</span></button><button class="top-avatar" title="Локальная панель">W</button></div>
+        </header>
+        <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+        <section id="app-view" class="page-content" aria-live="polite"></section>
+      </main>
+    </div>
+
+    <dialog id="lead-dialog" class="modal"></dialog>
+    <dialog id="content-dialog" class="modal modal-wide"></dialog>
+    <dialog id="generate-dialog" class="modal">
+      <div class="modal-head">
+        <div><div class="eyebrow">Контент-студия · План на неделю</div><h2 id="generate-heading">Сгенерировать 3 идеи для видео</h2><p>Бот подготовит три сценария и подписи. Ничего не публикуется без вашего одобрения.</p></div>
+        <button class="modal-close" type="button" data-close="generate-dialog" aria-label="Закрыть">×</button>
+      </div>
+      <form id="generate-form" action="/api/ai/scripts" method="post" aria-labelledby="generate-heading">
+        <div class="modal-body">
+          <div class="form-field">
+            <label for="generate-concept">Что продвигаем и кому?</label>
+            <textarea class="input" id="generate-concept" name="concept" rows="6" minlength="15" maxlength="4000" required aria-describedby="generate-help" placeholder="Опишите услугу, целевую аудиторию, цель роликов и исходный сценарий, если он есть."></textarea>
+            <small id="generate-help">Добавьте только факты о компании, которые можно использовать в рекламных материалах.</small>
+          </div>
+          <input type="hidden" name="count" value="3">
+        </div>
+        <div class="modal-footer"><button class="btn btn-small" type="button" data-close="generate-dialog">Отмена</button><button class="btn btn-primary btn-small" type="submit">Сгенерировать 3 идеи</button></div>
+      </form>
+    </dialog>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
