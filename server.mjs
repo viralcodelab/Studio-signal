@@ -181,6 +181,24 @@ function completionText(content) {
 }
 
 async function generateText(prompt, maxTokens) {
+  if (process.env.GROQ_API_KEY) {
+    const isScriptGen = maxTokens > 1000 || prompt.includes('JSON-массив') || prompt.includes('сценари');
+    const body = {
+      model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
+      messages: [{ role: 'user', content: prompt }],
+      max_tokens: maxTokens,
+      temperature: 0.3
+    };
+    if (!isScriptGen) body.response_format = { type: 'json_object' };
+    const result = await fetchJSON('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+      body: JSON.stringify(body)
+    }, 60_000);
+    const out = completionText(result.choices?.[0]?.message?.content);
+    if (!out) throw new Error('Groq не вернул текст. Проверьте лимиты и модель.');
+    return out;
+  }
   if (process.env.OPENROUTER_API_KEY) {
     const result = await fetchJSON(`${OPENROUTER_BASE}/chat/completions`, {
       method: 'POST',
