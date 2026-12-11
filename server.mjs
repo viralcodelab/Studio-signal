@@ -1086,6 +1086,83 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/health' && req.method === 'GET') {
       return json(res, 200, { ok: true, timestamp: new Date().toISOString(), uptime: process.uptime() });
     }
+    if (url.pathname === '/privacy' && req.method === 'GET') {
+      const html = `<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Политика конфиденциальности — Studio Signal</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 800px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #1a1a1a; }
+    h1 { color: #0A0A0F; border-bottom: 2px solid #0066FF; padding-bottom: 10px; }
+    h2 { margin-top: 30px; color: #333; }
+    a { color: #0066FF; }
+    .meta { color: #666; font-size: 0.9em; margin-bottom: 30px; }
+    ul { padding-left: 20px; }
+    li { margin-bottom: 8px; }
+    .contact { background: #f5f5f5; padding: 20px; border-radius: 8px; margin-top: 30px; }
+  </style>
+</head>
+<body>
+  <h1>Политика конфиденциальности Studio Signal</h1>
+  <p class="meta">Последнее обновление: ${new Date().toLocaleDateString('ru-RU')}</p>
+
+  <h2>1. Какие данные мы собираем</h2>
+  <p>Приложение обрабатывает только данные, необходимые для работы с Threads API и генерации контента:</p>
+  <ul>
+    <li><strong>Threads данные:</strong> публичные посты, комментарии, username, user ID — только из открытых источников или с вашего согласия через OAuth.</li>
+    <li><strong>Токены доступа:</strong> OAuth токены Meta (Threads/Instagram) хранятся зашифрованно (AES-256-GCM) в локальной SQLite базе.</li>
+    <li><strong>Лиды:</strong> текст постов, контактные данные, бюджет, сроки — для квалификации и передачи оператору.</li>
+    <li><strong>Генерируемый контент:</strong> сценарии, подписи, медиафайлы — хранятся локально до публикации.</li>
+  </ul>
+
+  <h2>2. Как используются данные</h2>
+  <ul>
+    <li>Поиск и квалификация лидов в Threads по ключевым фразам.</li>
+    <li>Генерация ИИ-ответов и сценариев через Groq/OpenRouter (только текст, без персональных данных).</li>
+    <li>Публикация контента в Threads/Instagram от вашего имени (только после вашего одобрения).</li>
+    <li>Аналитика: статистика лидов, конверсия, метрики постов.</li>
+  </ul>
+
+  <h2>3. Хранение и безопасность</h2>
+  <ul>
+    <li>SQLite база данных (<code>/data/app.db</code>) — на persistent volume (Railway Volume).</li>
+    <li>OAuth токены зашифрованы AES-256-GCM (ключ в <code>/data/.token-key</code>).</li>
+    <li>Медиафайлы в папке <code>/media</code> — только ваши загрузки и сгенерированные ролики.</li>
+    <li>Никакие данные не передаются третьим лицам, кроме Meta API (Threads/Instagram) и ИИ-провайдеров (Groq/OpenRouter) для генерации текста.</li>
+  </ul>
+
+  <h2>4. Ваши права</h2>
+  <ul>
+    <li>Отозвать доступ: в панели «Интеграции» → «Отключить аккаунт» (токены удаляются).</li>
+    <li>Удалить данные: кнопка «Удалить» в карточке лида/контента.</li>
+    <li>Экспорт: все данные доступны в панели для копирования.</li>
+  </ul>
+
+  <h2>5. Сторонние сервисы</h2>
+  <ul>
+    <li><strong>Meta (Threads/Instagram API):</strong> публикация, поиск, инсайты — по их <a href="https://developers.facebook.com/policy/" target="_blank">политике</a>.</li>
+    <li><strong>Groq (llama-3.1-8b-instant):</strong> генерация текста — по <a href="https://groq.com/privacy/" target="_blank">политике Groq</a>.</li>
+    <li><strong>OpenRouter (резерв):</strong> генерация текста — по <a href="https://openrouter.ai/privacy" target="_blank">политике OpenRouter</a>.</li>
+    <li><strong>Telegram Bot API:</strong> уведомления — по <a href="https://core.telegram.org/bots/privacy" target="_blank">политике Telegram</a>.</li>
+  </ul>
+
+  <h2>6. Куки и отслеживание</h2>
+  <p>Приложение не использует куки для трекинга, рекламы или аналитики. Только сессионные куки для OAuth (state параметр).</p>
+
+  <div class="contact">
+    <h2>Контакты</h2>
+    <p>Вопросы по конфиденциальности: через панель Studio Signal или email, указанный в Meta App Settings.</p>
+    <p>Домен приложения: <a href="${process.env.APP_URL || 'https://studio-signal-production.up.railway.app'}" target="_blank">${process.env.APP_URL || 'https://studio-signal-production.up.railway.app'}</a></p>
+    <p>Privacy Policy URL для Meta: <code>${process.env.APP_URL || 'https://studio-signal-production.up.railway.app'}/privacy</code></p>
+  </div>
+</body>
+</html>`;
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(html);
+      return;
+    }
     if (url.pathname.startsWith('/api/')) {
       if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return json(res, 403, { error: 'Origin не разрешён' });
       return await api(req, res, url);
