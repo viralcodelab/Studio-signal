@@ -125,8 +125,7 @@ const defaults = {
   weekly_concept: 'Рекламный ролик для моушн-студии: быстро, качественно, под ключ',
   // Telegram уведомления
   telegram_bot_token: process.env.TELEGRAM_BOT_TOKEN || '',
-  telegram_chat_id: process.env.TELEGRAM_CHAT_ID || '',
-  ensembledata_api_token: process.env.ENSEMBLEDATA_API_TOKEN || ''
+  telegram_chat_id: process.env.TELEGRAM_CHAT_ID || ''
 };
 for (const [k, v] of Object.entries(defaults)) db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(k, v);
 
@@ -264,11 +263,6 @@ async function graphGet(base, endpoint, fields, accessToken) {
   return fetchJSON(graphUrl(base, endpoint, { ...fields, access_token: accessToken }));
 }
 function normalizeText(s) { return String(s || '').toLocaleLowerCase('ru').replace(/https?:\/\/\S+/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' '); }
-const SEARCH_STOP_WORDS = new Set(['ищу', 'ищем', 'ищет', 'ищется', 'ищите', 'нужен', 'нужна', 'нужно', 'нужны', 'требуется', 'требуются', 'looking', 'need', 'needed', 'hiring']);
-function searchToken(phrase) {
-  const words = normalizeText(phrase).split(' ').filter(word => word.length >= 3 && /\p{L}/u.test(word) && !SEARCH_STOP_WORDS.has(word));
-  return words.sort((a, b) => b.length - a.length)[0] || '';
-}
 function extractQualification(text, timestamp) {
   const t = text.toLocaleLowerCase('ru');
   const ageHours = Math.max(0, (Date.now() - new Date(timestamp || now()).getTime()) / 3_600_000);
@@ -362,42 +356,43 @@ async function refreshLongLivedTokens() {
 }
 
 async function scanThreads(keywords) {
-  const apiToken = setting('ensembledata_api_token') || process.env.ENSEMBLEDATA_API_TOKEN;
-  if (!apiToken) throw new Error('Добавьте ENSEMBLEDATA_API_TOKEN в .env и перезапустите приложение');
+  const apiToken = process.env.APIFY_API_TOKEN;
+  if (!apiToken) throw new Error('Добавьте APIFY_API_TOKEN в .env (или Railway Variables) и перезапустите приложение');
   let total = 0, duplicates = 0;
-  const interval = Math.max(10, Math.min(1440, Number(setting('scan_interval_minutes')) || 15));
-  const allowed = Math.min(20, Math.max(1, Math.floor(2000 / (1440 / interval))));
+  // На бесплатном тарифе актор выполняет до трёх поисковых запросов за запуск.
+  // Запускаем отдельный поиск на фразу, чтобы ограничение первого keyword в форме
+  // не приводило к молчаливому пропуску остальных запросов.
   const queryPhrases = new Map();
   for (const raw of keywords) {
     const phrase = normalizeText(raw);
-    const query = searchToken(raw);
+    const query = String(raw || '').trim();
     if (!phrase || !query) continue;
-    if (!queryPhrases.has(query)) queryPhrases.set(query, new Set());
-    queryPhrases.get(query).add(phrase);
+    if (!queryPhrases.has(phrase)) queryPhrases.set(phrase, query);
   }
-  const picked = [...queryPhrases.keys()].slice(0, allowed);
-  for (const query of picked) {
-    const response = await fetchJSON('https://ensembledata.com/apis/threads/keyword/search?' + new URLSearchParams({ name: query, sorting: '1', token: apiToken }));
-    const results = Array.isArray(response.data) ? response.data : [];
-    for (const entry of results) {
-      const post = entry?.node?.thread?.thread_items?.[0]?.post || entry?.post || entry;
-      const fragments = post?.text_post_app_info?.text_fragments?.fragments || [];
-      const body = fragments.map(x => x.plaintext || '').join('') || post?.caption?.text || post?.text || '';
-      const username = post?.user?.username || post?.username || '';
-      const id = post?.pk || post?.id || '';
-      const shortcode = post?.code || post?.shortcode || '';
-      const timestamp = post?.taken_at ? new Date(Number(post.taken_at) * 1000).toISOString() : post?.timestamp || now();
-      const permalink = post?.permalink || (shortcode ? `https://www.threads.net/@${username}/post/${shortcode}` : '');
+  const picked = [...queryPhrases.entries()].slice(0, 3);
+  if (!picked.length) throw new Error('Добавьте хотя бы одну поисковую фразу в настройках Threads');
+  const since = new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
+  for (const [phrase, query] of picked) {
+    const response = await fetchJSON('https://api.apify.com/v2/acts/ownscraper~threads-scraper/run-sync-get-dataset-items?' + new URLSearchParams({ maxTotalChargeUsd: '0.05', format: 'json' }), {
+      method: 'POST', headers: { authorization: `Bearer ${apiToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ keywords: [query], maxPostsPerKeyword: 20, sort: 'recent', since })
+    }, 240_000);
+    const results = Array.isArray(response) ? response : [];
+    for (const post of results) {
+      if (post?.type !== 'post') continue;
+      const body = String(post.text || '').trim();
+      const username = post.authorUsername || '';
+      const id = String(post.id || '').trim();
       if (!id || !body) continue;
-      if (post?.text_post_app_info?.can_reply === false) continue;
-      const text = normalizeText(body);
-      if (![...queryPhrases.get(query)].some(phrase => text.includes(phrase))) continue;
-      const inserted = addLead({ id, text: body, username, permalink, timestamp });
+      const resultKeyword = normalizeText(post.keyword || '');
+      if (resultKeyword && resultKeyword !== phrase && !normalizeText(body).includes(phrase)) continue;
+      if (!resultKeyword && !normalizeText(body).includes(phrase)) continue;
+      const inserted = addLead({ id, text: body, username, permalink: post.url || '', timestamp: post.createdAt || now() });
       if (inserted.added) total++; else duplicates++;
     }
   }
   addEvent('threads_scan', `Новых: ${total}; дублей: ${duplicates}`);
-  return { added: total, duplicates, searched: picked.length, capped: queryPhrases.size > picked.length };
+  return { added: total, duplicates, searched: picked.length, capped: queryPhrases.size > picked.length, keywords: picked.map(([, query]) => query) };
 }
 
 async function draftReply(lead) {
@@ -448,6 +443,7 @@ async function autoReplyQualifiedLeads() {
 
 async function createThreadsText(text, replyTo) {
   if (Buffer.byteLength(text, 'utf8') > 500) throw new Error('Ответ длиннее лимита Threads — сократите до 500 UTF-8 байт.');
+  if (replyTo && !/^\d+$/.test(String(replyTo))) throw new Error('Не удалось ответить: у исходной публикации нет числового Threads ID. Просканируйте её заново через Apify.');
   const token = tokenFor('threads');
   const connection = stmt('SELECT user_id FROM connections WHERE provider=?').get('threads');
   const container = await graphPost(THREADS_GRAPH, `${connection.user_id}/threads`, {
@@ -824,7 +820,6 @@ async function api(req, res, url) {
   }
   if (req.method === 'GET' && route === '/api/bootstrap') {
     const settingObj = Object.fromEntries(stmt('SELECT key,value FROM settings').all().map(r => [r.key, r.value]));
-    settingObj.ensembledata_api_token = settingObj.ensembledata_api_token ? 'configured' : '';
     const leadRows = stmt('SELECT * FROM leads ORDER BY CASE status WHEN \'new\' THEN 0 WHEN \'needs_review\' THEN 1 ELSE 2 END,score DESC,created_at DESC LIMIT 200').all();
     const contentRows = stmt('SELECT * FROM content ORDER BY updated_at DESC LIMIT 100').all().map(cleanContent);
     const counts = stmt("SELECT COUNT(*) total, SUM(CASE WHEN status IN ('new','needs_review','draft_reply') THEN 1 ELSE 0 END) open, SUM(CASE WHEN status='replied' THEN 1 ELSE 0 END) replied FROM leads").get();
