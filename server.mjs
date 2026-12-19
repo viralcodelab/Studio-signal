@@ -61,7 +61,7 @@ db.exec(`
     created_at TEXT, status TEXT NOT NULL DEFAULT 'new', score INTEGER NOT NULL DEFAULT 0,
     reason TEXT NOT NULL DEFAULT '', need TEXT NOT NULL DEFAULT '', budget TEXT NOT NULL DEFAULT '',
     timing TEXT NOT NULL DEFAULT '', reply_draft TEXT NOT NULL DEFAULT '',
-    sent_reply TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    sent_reply TEXT NOT NULL DEFAULT '', auto_reply_attempted_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     UNIQUE(platform, external_id), UNIQUE(platform, dedupe_key)
   );
   CREATE TABLE IF NOT EXISTS content (
@@ -87,6 +87,7 @@ const contentColumns = new Set(db.prepare('PRAGMA table_info(content)').all().ma
 if (!contentColumns.has('ai_generated')) db.exec('ALTER TABLE content ADD COLUMN ai_generated INTEGER NOT NULL DEFAULT 0');
 const leadColumns = new Set(db.prepare('PRAGMA table_info(leads)').all().map(row => row.name));
 if (!leadColumns.has('outcome')) db.exec("ALTER TABLE leads ADD COLUMN outcome TEXT NOT NULL DEFAULT ''");
+if (!leadColumns.has('auto_reply_attempted_at')) db.exec("ALTER TABLE leads ADD COLUMN auto_reply_attempted_at TEXT NOT NULL DEFAULT ''");
 
 const secretPath = path.join(ROOT, 'data', '.token-key');
 if (!fs.existsSync(secretPath)) fs.writeFileSync(secretPath, crypto.randomBytes(32), { mode: 0o600, flag: 'wx' });
@@ -108,8 +109,8 @@ const defaults = {
   keywords: 'монтаж',
   scan_interval_minutes: '480',
   auto_scan: 'true',
-  auto_reply: 'false',
-  auto_reply_daily_cap: '5',
+  auto_reply: 'true',
+  auto_reply_daily_cap: '3',
   approval_required: 'true',
   comfy_url: process.env.COMFY_URL || 'http://127.0.0.1:8188',
   comfy_workflow: process.env.COMFY_WORKFLOW || '',
@@ -154,6 +155,10 @@ if (internalState('threads_video_scan_v1') !== 'done') {
   saveSettings({ auto_scan: 'true', keywords: 'монтаж', scan_interval_minutes: '480' });
   setInternalState('threads_video_scan_v1', 'done');
 }
+if (internalState('threads_auto_reply_v1') !== 'done') {
+  saveSettings({ auto_reply: 'true', auto_reply_daily_cap: '3' });
+  setInternalState('threads_auto_reply_v1', 'done');
+}
 function addEvent(kind, detail = '') { stmt('INSERT INTO events(kind,detail,created_at) VALUES(?,?,?)').run(kind, String(detail).slice(0, 1000), now()); }
 
 async function sendTelegram(text) {
@@ -161,15 +166,24 @@ async function sendTelegram(text) {
   const chatId = setting('telegram_chat_id') || process.env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) return;
   try {
-    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, text: text.slice(0, 4000), parse_mode: 'HTML' }),
       signal: AbortSignal.timeout(5000)
     });
+    if (!response.ok) throw new Error(`Telegram API вернул HTTP ${response.status}`);
   } catch (e) {
     addEvent('telegram_error', e.message);
   }
+}
+async function sendScanSummary(scan, autoReplyResult) {
+  const autoReplies = typeof autoReplyResult === 'number' ? { sent: autoReplyResult, failed: 0 } : (autoReplyResult || { sent: 0, failed: 0 });
+  const counts = stmt(`SELECT COUNT(*) total,
+    SUM(CASE WHEN status IN ('new','needs_review','draft_reply') THEN 1 ELSE 0 END) awaiting
+    FROM leads WHERE platform='threads'`).get();
+  const budgetLine = scan.budget ? `\nApify за цикл: $${scan.budget.spent.toFixed(2)} / $${scan.budget.limit.toFixed(2)}` : '';
+  await sendTelegram(`📊 <b>Скан Threads завершён</b>\nНовых лидов в этом запуске: ${scan.added}\nВсего лидов в базе: ${counts.total || 0}\nОжидают обработки: ${counts.awaiting || 0}\nНерелевантных постов отсеяно: ${scan.rejected || 0}\nАвтокомментариев отправлено: ${autoReplies.sent}\nОшибок автоотправки: ${autoReplies.failed}${budgetLine}`);
 }
 function publicConnection(provider) {
   const c = stmt('SELECT user_id,username,expires_at,updated_at FROM connections WHERE provider=?').get(provider);
@@ -288,11 +302,19 @@ async function graphGet(base, endpoint, fields, accessToken) {
   return fetchJSON(graphUrl(base, endpoint, { ...fields, access_token: accessToken }));
 }
 function normalizeText(s) { return String(s || '').toLocaleLowerCase('ru').replace(/https?:\/\/\S+/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' '); }
+function isVideoEditingRequest(text) {
+  const body = String(text || '');
+  const hasVideoEditingContext = /(?:видео|видеорол|видеомонтаж|ролик|рилс|reels|shorts|клип|моушн|motion\s*design|анимац)/iu.test(body)
+    && /(?:монтаж|монтаж[её]р|монтир|анимац)/iu.test(body);
+  const asksForService = /(?:ищу|ищем|нужен|нужна|нужно|нужны|требуется|требуются|посоветуйте|подскажите|кто\s+(?:может|умеет)|хочу\s+(?:заказать|найти)|заказать|ищет)/iu.test(body);
+  const nonVideoInstallation = /(?:гипсокартон|ремонт|строительств|монтаж\s+(?:мебел|окон|двер|кухн|кондиционер|сантехн|электрик)|сборк[аеи]\s+мебел)/iu.test(body);
+  return hasVideoEditingContext && asksForService && !nonVideoInstallation;
+}
 function extractQualification(text, timestamp) {
   const t = text.toLocaleLowerCase('ru');
   const ageHours = Math.max(0, (Date.now() - new Date(timestamp || now()).getTime()) / 3_600_000);
   const freshness = Math.max(0, Math.round(25 - ageHours / 4));
-  const needMatch = text.match(/(?:нужен|нужна|нужно|ищу|интересует|требуется|хочу)\s+[^.!?\n]{2,100}/iu);
+  const needMatch = text.match(/(?:нужен|нужна|нужно|ищу|интересует|требуется|хочу|посоветуйте|подскажите|кто\s+(?:может|умеет))\s+[^.!?\n]{2,100}/iu);
   const budgetMatch = text.match(/(?:\d[\d\s.,]{2,}\s*(?:₽|руб(?:лей|ля)?|р\.?|\$|€)|бюджет[^.!?\n]{0,50})/iu);
   const timingMatch = text.match(/(?:срочно|сегодня|на этой неделе|на следующей неделе|через\s+недел|в течение\s+\d+\s*(?:дн|нед|мес)|до\s+(?:конца|\d|понедельник|вторник|среды|четверга|пятницы|субботы|воскресенья|пн|вт|ср|чт|пт|сб|вс)|к\s+\d{1,2})[^.!?\n]*/iu);
   let score = freshness;
@@ -388,6 +410,8 @@ async function scanThreads(keywords) {
   apifyScanInProgress = true;
   try {
     let total = 0, duplicates = 0, rejected = 0;
+    const ownThreads = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
+    const ownUsername = String(ownThreads?.username || '').replace(/^@/, '').toLocaleLowerCase('en');
     const rawQuery = String(keywords?.[0] || 'монтаж').trim();
     const phrase = normalizeText(rawQuery);
     if (!phrase) throw new Error('Укажите ключевую фразу для поиска.');
@@ -420,11 +444,10 @@ async function scanThreads(keywords) {
       const username = post.authorUsername || '';
       const id = String(post.id || '').trim();
       if (!id || !body) continue;
-      const hasVideoEditingContext = /(?:видео|видеорол|видеомонтаж|ролик|рилс|reels|shorts|клип|моушн|motion\s*design|анимац)/iu.test(body)
-        && /(?:монтаж|монтаж[её]р|монтир|анимац)/iu.test(body);
-      const asksForService = /(?:ищу|ищем|нужен|нужна|нужно|нужны|требуется|требуются|посоветуйте|подскажите|кто\s+(?:может|умеет)|хочу\s+(?:заказать|найти)|заказать|ищет)/iu.test(body);
-      const nonVideoInstallation = /(?:гипсокартон|ремонт|строительств|монтаж\s+(?:мебел|окон|двер|кухн|кондиционер|сантехн|электрик)|сборк[аеи]\s+мебел)/iu.test(body);
-      if (!hasVideoEditingContext || !asksForService || nonVideoInstallation) { rejected++; continue; }
+      const authorId = String(post.authorId || '').trim();
+      const normalizedAuthor = String(username).replace(/^@/, '').toLocaleLowerCase('en');
+      if ((ownThreads?.user_id && authorId === String(ownThreads.user_id)) || (ownUsername && normalizedAuthor === ownUsername)) { rejected++; continue; }
+      if (!isVideoEditingRequest(body)) { rejected++; continue; }
       const inserted = addLead({ id, text: body, username, permalink: post.url || '', timestamp: post.createdAt || now() });
       if (inserted.added) total++; else duplicates++;
     }
@@ -440,30 +463,47 @@ async function draftReply(lead) {
   const brief = setting('brand_brief');
   if (!aiProviderStatus().configured) {
     const qualification = extractQualification(lead.text, lead.created_at);
-    if (!qualification.need) return 'Здравствуйте! Подскажите, пожалуйста, что именно нужно сделать и какой результат вы ожидаете?';
-    if (!qualification.budget) return 'Здравствуйте! Подскажите, пожалуйста, какой бюджет вы рассматриваете для этой задачи?';
-    if (!qualification.timing) return 'Здравствуйте! К какому сроку нужен результат?';
-    if (/ролик|видео|монтаж|reels|shorts/i.test(lead.text)) return 'Здравствуйте! Подскажите, пожалуйста, хронометраж ролика и желаемый стиль монтажа — это поможет оценить задачу.';
-    return 'Здравствуйте! Вижу, что задача, бюджет и срок уже указаны. Какой результат будет для вас главным критерием?';
+    const options = !qualification.budget
+      ? ['Здравствуйте! Поможем с видеомонтажом. Какой формат ролика и бюджет вы рассматриваете? Напишите нам в личные сообщения — обсудим задачу.', 'Здравствуйте! Мы занимаемся монтажом видео. Подскажите, пожалуйста, какой объём работы и бюджет планируете? Можно написать нам в личку.']
+      : !qualification.timing
+        ? ['Здравствуйте! Можем обсудить монтаж ролика. К какому сроку он вам нужен? Напишите нам в личные сообщения — уточним детали.', 'Здравствуйте! Подскажите, пожалуйста, к какой дате нужен готовый ролик? Будем рады обсудить задачу в личке.']
+        : ['Здравствуйте! Мы занимаемся видеомонтажом. Напишите нам в личные сообщения — обсудим стиль и детали ролика.', 'Здравствуйте! Готовы обсудить ваш ролик. Напишите нам в личку, чтобы подобрать формат и договориться о деталях.'];
+    const hash = crypto.createHash('sha256').update(String(lead.external_id || lead.id)).digest().readUInt32BE(0);
+    return options[hash % options.length];
   }
-  const prompt = `Составь короткий естественный ответ-комментарий на русском к посту Threads. Не утверждай, что видел профиль или знаешь бюджет, если это не написано. Если данных не хватает, задай один вежливый уточняющий вопрос. Без давления, спама и повторяющихся фраз. До 240 символов.\nКонтекст бренда: ${brief || 'профессиональный подрядчик'}\nПост: ${lead.text}`;
+  const recentReplies = stmt("SELECT sent_reply FROM leads WHERE sent_reply<>'' ORDER BY updated_at DESC LIMIT 8").all().map(row => row.sent_reply).filter(Boolean);
+  const prompt = `Составь короткий естественный ответ-комментарий на русском к посту Threads от моушн-студии, которая делает видеомонтаж. Вежливо предложи написать нам в личные сообщения, чтобы обсудить работу. Не утверждай, что знаешь бюджет, сроки или детали, если этого нет в посте. Если информации не хватает, задай один конкретный вопрос. Без давления и спама. Не копируй формулировки предыдущих ответов. До 240 символов.\nКонтекст бренда: ${brief || 'моушн-студия, видеомонтаж и анимация'}\nНе повторяй эти недавние комментарии: ${recentReplies.join(' | ') || 'пока нет'}\nПост: ${lead.text}`;
   const out = await generateText(prompt, 120);
   if (!out) throw new Error('ИИ не вернул текст ответа');
   return out.trim().replace(/^"|"$/g, '').slice(0, 500);
 }
 
 async function autoReplyQualifiedLeads() {
-  if (setting('auto_reply') !== 'true' || !stmt('SELECT 1 FROM connections WHERE provider=?').get('threads')) return 0;
-  const cap = Math.max(1, Math.min(20, Number(setting('auto_reply_daily_cap')) || 5));
+  const ownThreads = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
+  if (setting('auto_reply') !== 'true' || !ownThreads) return { sent: 0, failed: 0 };
+  const ownUsername = String(ownThreads.username || '').replace(/^@/, '').toLocaleLowerCase('en');
+  const cap = Math.max(1, Math.min(3, Number(setting('auto_reply_daily_cap')) || 3));
   const since = new Date(Date.now() - 86400_000).toISOString();
   const freshSince = new Date(Date.now() - 48 * 3600_000).toISOString();
   let sent = Number(stmt("SELECT COUNT(*) n FROM leads WHERE platform='threads' AND status='replied' AND updated_at>=?").get(since)?.n || 0);
-  let thisRun = 0;
-  const candidates = stmt(`SELECT * FROM leads WHERE platform='threads' AND status='new' AND score>=75 AND created_at>=?
-    AND length(need)>0 AND length(budget)>0 AND length(timing)>0 ORDER BY score DESC,created_at DESC LIMIT 20`).all(freshSince);
+  let thisRun = 0, failed = 0;
+  const candidates = stmt(`SELECT * FROM leads WHERE platform='threads' AND status IN ('new','needs_review') AND score>=25 AND created_at>=?
+    AND length(auto_reply_attempted_at)=0 ORDER BY score DESC,created_at DESC LIMIT 30`).all(freshSince);
   for (const lead of candidates) {
-    if (sent >= cap || thisRun >= 3) break;
-    if (lead.username && stmt("SELECT 1 FROM leads WHERE platform='threads' AND status='replied' AND lower(username)=lower(?) AND updated_at>=? LIMIT 1").get(lead.username, since)) continue;
+    if (sent >= cap || thisRun >= 1) break;
+    const leadUsername = String(lead.username || '').replace(/^@/, '').toLocaleLowerCase('en');
+    if (ownUsername && leadUsername === ownUsername) {
+      stmt("UPDATE leads SET auto_reply_attempted_at=?,reason=reason || '; собственные публикации исключены из автоответа',updated_at=? WHERE id=?").run(now(), now(), lead.id);
+      continue;
+    }
+    if (!/^\d+$/.test(String(lead.external_id || '')) || !isVideoEditingRequest(lead.text)) continue;
+    const attemptedAt = now();
+    const claimed = stmt("UPDATE leads SET auto_reply_attempted_at=? WHERE id=? AND length(auto_reply_attempted_at)=0").run(attemptedAt, lead.id);
+    if (!claimed.changes) continue;
+    if (lead.username && stmt("SELECT 1 FROM leads WHERE platform='threads' AND status='replied' AND lower(username)=lower(?) AND updated_at>=? LIMIT 1").get(lead.username, since)) {
+      stmt("UPDATE leads SET reason=reason || '; этому автору уже отвечали за последние сутки',updated_at=? WHERE id=?").run(now(), lead.id);
+      continue;
+    }
     if (/медицин|лечени|диагноз|болезн|кредит|ипотек|долг|инвести|юрид|адвокат|преступлен|судеб|психолог|насили|дискримин|увольн|пособи/i.test(lead.text)) {
       stmt("UPDATE leads SET status='needs_review',reason=reason || '; сложная тема — нужна проверка человеком',updated_at=? WHERE id=?").run(now(), lead.id);
       continue;
@@ -475,11 +515,12 @@ async function autoReplyQualifiedLeads() {
       addEvent('auto_reply_sent', `@${lead.username || 'Threads user'}; reply ${sentPost.id}`);
       sent++; thisRun++;
     } catch (e) {
+      failed++;
       stmt("UPDATE leads SET status='needs_review',reason=reason || '; автоответ не отправлен — нужна проверка',updated_at=? WHERE id=?").run(now(), lead.id);
       addEvent('auto_reply_error', `@${lead.username || lead.id}: ${e.message}`);
     }
   }
-  return thisRun;
+  return { sent: thisRun, failed };
 }
 
 async function createThreadsText(text, replyTo) {
@@ -893,7 +934,10 @@ async function api(req, res, url) {
   if (req.method === 'POST' && route === '/api/threads/scan') {
     const body = await readBody(req); const keywords = body.keywords || setting('keywords').split(/\r?\n/).map(x => x.trim()).filter(Boolean);
     const result = await scanThreads(keywords);
-    result.autoReplies = await autoReplyQualifiedLeads();
+    const autoReplyResult = await autoReplyQualifiedLeads();
+    result.autoReplies = autoReplyResult.sent;
+    result.autoReplyErrors = autoReplyResult.failed;
+    await sendScanSummary(result, autoReplyResult);
     return json(res, 200, result);
   }
   if (req.method === 'POST' && route === '/api/analytics/refresh') return json(res, 200, await refreshInsights());
@@ -1048,12 +1092,7 @@ setInterval(() => {
   setInternalState('last_auto_scan_slot', slot);
   void scanThreads(setting('keywords').split(/\r?\n/).map(x => x.trim()).filter(Boolean))
     .then(result => {
-      const msg = `✅ <b>Авто-скан завершён</b>\nЗапрос: ${result.keyword}\nНовых лидов: ${result.added}\nДублей: ${result.duplicates}\nРасход Apify: $${result.budget.spent.toFixed(2)} из $${result.budget.limit.toFixed(2)}`;
-      sendTelegram(msg);
-      return autoReplyQualifiedLeads();
-    })
-    .then(autoReplies => {
-      if (autoReplies > 0) sendTelegram(`📤 <b>Автоответов отправлено:</b> ${autoReplies}`);
+      return autoReplyQualifiedLeads().then(autoReplyResult => sendScanSummary(result, autoReplyResult));
     })
     .catch(e => {
       addEvent('auto_scan_error', e.message);
