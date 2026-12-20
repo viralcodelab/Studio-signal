@@ -35,7 +35,10 @@ function badge(status, content = false) {
 }
 function leadRow(lead) {
   const name = lead.username ? `@${lead.username}` : 'Пользователь Threads';
-  return `<tr data-lead="${esc(lead.id)}"><td><div class="lead-author"><span class="mini-avatar">${esc((lead.username || 'T')[0].toUpperCase())}</span>${esc(name)}</div></td><td><div class="lead-excerpt">${esc(lead.text)}</div><div class="priority-meta">${esc(lead.platform)} · ${esc(relative(lead.created_at))}</div></td><td><span class="priority-label">${Number(lead.score)} / 100</span></td><td>${badge(lead.status)}</td><td>${esc(lead.budget || '—')}</td><td>↗</td></tr>`;
+  const replyAction = lead.platform === 'threads' && lead.permalink
+    ? `<button class="btn btn-small" data-action="compose-reply" data-id="${esc(lead.id)}">Ответить ↗</button>`
+    : '↗';
+  return `<tr data-lead="${esc(lead.id)}"><td><div class="lead-author"><span class="mini-avatar">${esc((lead.username || 'T')[0].toUpperCase())}</span>${esc(name)}</div></td><td><div class="lead-excerpt">${esc(lead.text)}</div><div class="priority-meta">${esc(lead.platform)} · ${esc(relative(lead.created_at))}</div></td><td><span class="priority-label">${Number(lead.score)} / 100</span></td><td>${badge(lead.status)}</td><td>${esc(lead.budget || '—')}</td><td>${replyAction}</td></tr>`;
 }
 function overview() {
   const d = state.data, leads = d.leads || [], fresh = leads.filter(x => Date.now() - new Date(x.created_at).getTime() < 86400000).length;
@@ -173,7 +176,7 @@ async function openLead(id) {
   const outcomeLabels = {'':'— не задано','contacted':'Связались','quoted':'Запрос цены / КП','deal':'Сделка','junk':'Нецелевой'};
   dialog.innerHTML = `<div class="modal-head"><div><div class="eyebrow">Карточка лида · ${esc(relative(lead.created_at))}</div><h2>@${esc(lead.username||'thread-user')}</h2><p>${esc(lead.platform)} · приоритет ${Number(lead.score)}/100</p></div><button class="modal-close" data-close="lead-dialog" aria-label="Закрыть">×</button></div>
     <div class="modal-body"><div class="detail-meta">${badge(lead.status)}<span class="platform-badge">${esc(lead.reason)}</span>${lead.permalink?`<a class="platform-badge" href="${esc(lead.permalink)}" target="_blank" rel="noreferrer">Открыть исходный пост ↗</a>`:''}</div><div class="detail-text">${esc(lead.text)}</div><div style="height:14px"></div><div class="form-grid"><div class="form-field"><label for="lead-need">Задача</label><input id="lead-need" class="input" value="${esc(lead.need)}" placeholder="Уточнить, что требуется"></div><div class="form-field"><label for="lead-budget">Бюджет</label><input id="lead-budget" class="input" value="${esc(lead.budget)}" placeholder="Не делать предположений"></div><div class="form-field"><label for="lead-timing">Сроки</label><input id="lead-timing" class="input" value="${esc(lead.timing)}" placeholder="Когда нужна услуга"></div><div class="form-field"><label for="lead-status">Дальнейшее действие</label><select id="lead-status" class="input"><option value="new" ${lead.status==='new'?'selected':''}>Оставить активным</option><option value="needs_review" ${lead.status==='needs_review'?'selected':''}>Нужно уточнить</option><option value="handoff" ${lead.status==='handoff'?'selected':''}>Передать человеку</option></select></div><div class="form-field"><label for="lead-outcome">Результат (для аналитики)</label><select id="lead-outcome" class="input">${outcomes.map(v=>`<option value="${v}" ${lead.outcome===v?'selected':''}>${outcomeLabels[v]}</option>`).join('')}</select></div><div class="form-field full"><label for="lead-reply">Черновик комментария</label><textarea id="lead-reply" class="input" rows="3" placeholder="Создайте ответ и проверьте тон перед отправкой">${esc(lead.reply_draft || '')}</textarea><small>Для лида, где не хватает задачи, бюджета или сроков, задайте уточнение либо передайте человеку. Ответ отправляется только по нажатию кнопки.</small></div></div></div>
-    <div class="modal-footer"><button class="btn btn-small" data-action="save-lead" data-id="${esc(lead.id)}">Сохранить карточку</button><div class="modal-actions"><button class="btn btn-small" data-action="handoff-lead" data-id="${esc(lead.id)}">Передать человеку</button><button class="btn btn-small" data-action="draft-reply" data-id="${esc(lead.id)}">Сгенерировать ответ</button><button class="btn btn-primary btn-small" data-action="send-reply" data-id="${esc(lead.id)}">Проверить и отправить ↗</button></div></div>`;
+    <div class="modal-footer"><button class="btn btn-small" data-action="save-lead" data-id="${esc(lead.id)}">Сохранить карточку</button><div class="modal-actions"><button class="btn btn-small" data-action="handoff-lead" data-id="${esc(lead.id)}">Передать человеку</button><button class="btn btn-small" data-action="draft-reply" data-id="${esc(lead.id)}">Сгенерировать ответ</button><button class="btn btn-primary btn-small" data-action="compose-reply" data-id="${esc(lead.id)}">Открыть ответ в Threads ↗</button></div></div>`;
   dialog.showModal();
 }
 
@@ -218,6 +221,27 @@ async function handleAction(el) {
     const reply=$('#lead-reply').value.trim(); if (!reply) return toast('Сначала создайте или напишите ответ.',true);
     if (!confirm('Отправить этот комментарий от подключённого Threads аккаунта?')) return;
     const done=busy(el,'Отправляю…'); try { await saveLead(id); await api('/api/leads/send',{id,reply}); await reload(); toast('Комментарий опубликован в Threads.'); } catch(e){toast(e.message,true);} finally{done();}
+  } else if (action === 'compose-reply') {
+    const lead = state.data.leads.find(item => item.id === id);
+    if (!lead?.permalink) return toast('У лида нет ссылки на исходный пост Threads.', true);
+    const match = lead.permalink.match(/\/(?:@[^/]+\/)?post\/([^/?#]+)/i) || lead.permalink.match(/\/t\/([^/?#]+)/i);
+    if (!match) return toast('Не удалось получить код поста из ссылки. Откройте исходный пост и ответьте вручную.', true);
+    const textarea = $('#lead-reply');
+    let reply = textarea?.value.trim() || lead.reply_draft || '';
+    const done = busy(el, 'Готовлю ответ…');
+    try {
+      if (!reply) {
+        const generated = await api('/api/leads/draft', { id });
+        reply = generated.reply;
+        if (textarea) textarea.value = reply;
+      }
+      if (!reply) throw new Error('Не удалось подготовить текст ответа.');
+      const intent = new URL('https://www.threads.com/intent/post');
+      intent.searchParams.set('reply_post_shortcode', match[1]);
+      intent.searchParams.set('text', reply);
+      location.assign(intent.toString());
+    } catch (e) { toast(e.message, true); }
+    finally { done(); }
   } else if (action === 'new-content') {
     try { const r=await api('/api/content/create',{title:'Новая идея'}); await reload(); await openContent(r.id); } catch(e){toast(e.message,true);}
   } else if (action === 'generate-week') {
@@ -284,8 +308,8 @@ document.addEventListener('click', async e => {
   const nav=e.target.closest('[data-nav], .nav-item'); if(nav){e.preventDefault();go(nav.dataset.nav||nav.dataset.view);$('#sidebar').classList.remove('open');return;}
   const filter=e.target.closest('[data-filter]'); if(filter){state.leadFilter=filter.dataset.filter;paint();return;}
   const cfilter=e.target.closest('[data-content-filter]'); if(cfilter){state.contentFilter=cfilter.dataset.contentFilter;paint();return;}
-  const lead=e.target.closest('[data-lead]'); if(lead){await openLead(lead.dataset.lead);return;}
   const act=e.target.closest('[data-action]'); if(act){await handleAction(act);return;}
+  const lead=e.target.closest('[data-lead]'); if(lead){await openLead(lead.dataset.lead);return;}
   if (e.target.id === 'test-telegram') {
     const btn = e.target;
     const done = busy(btn, 'Отправляю…');
