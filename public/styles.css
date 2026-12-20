@@ -2,3 +2,6 @@
 /* Dashboard baseline matches the requested 140% browser view. */
 html{zoom:1.4}
 @media(max-width:720px){html{zoom:1}}
+/* Keep editor dialogs compact at the enlarged dashboard scale. */
+.modal{zoom:.75}
+@media(max-width:720px){.modal{zoom:1}}
