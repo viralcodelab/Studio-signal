@@ -6,3 +6,5 @@ html{zoom:1.4}
 .modal{zoom:.75}
 @media(max-width:720px){.modal{zoom:1}}
 .left-stack{display:grid;gap:10px;align-content:start}
+/* Lead list sorting controls */
+.toolbar-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.sort-label{font-size:10px;color:var(--muted);white-space:nowrap}.sort-select{max-width:230px;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink);font-size:10px;outline:none}.sort-select:focus{border-color:#9bb2eb;box-shadow:0 0 0 3px rgba(40,89,214,.08)}@media(max-width:720px){.toolbar-controls{width:100%;justify-content:stretch}.sort-select{flex:1;max-width:none}.toolbar-controls .search-input{width:100%}}

@@ -5,7 +5,7 @@ const fmt = d => { if (!d) return '—'; const date = new Date(d); return Number
 const relative = d => { if (!d) return 'без даты'; const h = Math.max(0, Math.round((Date.now() - new Date(d).getTime()) / 3600000)); return h < 1 ? 'только что' : h < 24 ? `${h} ч назад` : `${Math.floor(h/24)} дн назад`; };
 const STATUS = { new:'Новый', needs_review:'Уточнить', draft_reply:'Ответ на проверке', handoff:'Передан человеку', replied:'Отвечено' };
 const CONTENT_STATUS = { draft:'Черновик', approved:'Одобрено', scheduled:'Запланировано', published:'Опубликовано', failed:'Ошибка' };
-let state = { active:'overview', data:null, leadFilter:'all', contentFilter:'all', query:'', selectedAssets:[] };
+let state = { active:'overview', data:null, leadFilter:'all', leadSort:'newest', contentFilter:'all', query:'', selectedAssets:[] };
 let toastTimer;
 
 async function api(url, body) {
@@ -77,9 +77,13 @@ function overview() {
 function leadsPage() {
   const all = state.data.leads || [];
   const filtered = all.filter(l => (state.leadFilter === 'all' || (state.leadFilter === 'open' && ['new','needs_review','draft_reply'].includes(l.status)) || (state.leadFilter === 'review' && ['needs_review','handoff'].includes(l.status)) || (state.leadFilter === 'done' && l.status === 'replied')) && (!state.query || `${l.username} ${l.text} ${l.need}`.toLowerCase().includes(state.query.toLowerCase())));
+  filtered.sort((a,b) => state.leadSort === 'oldest' ? new Date(a.created_at) - new Date(b.created_at)
+    : state.leadSort === 'score-desc' ? Number(b.score || 0) - Number(a.score || 0)
+    : state.leadSort === 'score-asc' ? Number(a.score || 0) - Number(b.score || 0)
+    : new Date(b.created_at) - new Date(a.created_at));
   const tabs = [['all','Все'],['open','Активные'],['review','На уточнении'],['done','Отвеченные']];
   return `${pageHeader('Лиды','Поиск по фразам, приоритет свежих запросов, дедупликация и проверка ответа.',`<button class="btn" data-action="add-lead">＋ Тестовый лид</button><button class="btn btn-primary" data-action="scan">⌕ Сканировать</button>`)}
-    <section class="panel"><div class="toolbar"><div class="filters">${tabs.map(([k,t])=>`<button class="filter-tab ${state.leadFilter===k?'active':''}" data-filter="${k}">${t}</button>`).join('')}</div><input class="search-input" id="lead-search" type="search" aria-label="Поиск по лидам" placeholder="Поиск по тексту или автору…" value="${esc(state.query)}"></div>
+    <section class="panel"><div class="toolbar"><div class="filters">${tabs.map(([k,t])=>`<button class="filter-tab ${state.leadFilter===k?'active':''}" data-filter="${k}">${t}</button>`).join('')}</div><div class="toolbar-controls"><label class="sort-label" for="lead-sort">Сортировать</label><select class="sort-select" id="lead-sort"><option value="newest" ${state.leadSort==='newest'?'selected':''}>Сначала новые</option><option value="oldest" ${state.leadSort==='oldest'?'selected':''}>Сначала старые</option><option value="score-desc" ${state.leadSort==='score-desc'?'selected':''}>Приоритет: высокий → низкий</option><option value="score-asc" ${state.leadSort==='score-asc'?'selected':''}>Приоритет: низкий → высокий</option></select><input class="search-input" id="lead-search" type="search" aria-label="Поиск по лидам" placeholder="Поиск по тексту или автору…" value="${esc(state.query)}"></div></div>
       ${filtered.length ? `<div class="lead-table-wrap"><table class="lead-table"><thead><tr><th>Автор</th><th>Пост</th><th>Приоритет</th><th>Статус</th><th>Бюджет</th><th></th></tr></thead><tbody>${filtered.map(leadRow).join('')}</tbody></table></div>` : `<div class="empty-state"><div class="empty-icon">⌕</div><b>${all.length ? 'Ничего не найдено' : 'Очередь лидов пока пуста'}</b><p>${all.length ? 'Измените запрос или фильтр.' : 'Сканируйте собственные тестовые посты или настройте разрешение на поиск публичных постов Threads.'}</p>${all.length ? '' : '<button class="btn btn-primary btn-small" data-nav="settings">Настроить поиск</button>'}</div>`}
     </section>`;
 }
@@ -334,6 +338,7 @@ document.addEventListener('input', e => {
   if(e.target.id==='lead-search'){state.query=e.target.value;const pos=e.target.selectionStart;paint();const input=$('#lead-search');input?.focus();input?.setSelectionRange(pos,pos);}
 });
 document.addEventListener('change', async e => {
+  if(e.target.id==='lead-sort'){state.leadSort=e.target.value;paint();return;}
   if(e.target.id==='asset-files'){
     const files=[...e.target.files]; const list=$('#asset-list'); if(list) list.textContent=files.length?`Загрузка ${files.length} файла(ов)…`:'';
     try { state.selectedAssets=[]; for(const file of files){ if(file.size>28*1024*1024) throw new Error(`${file.name}: файл больше 28 МБ`); const data=await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result);r.onerror=no;r.readAsDataURL(file)}); const result=await api('/api/content/upload',{name:file.name,data}); state.selectedAssets.push(result.filename); } if(list) list.textContent=state.selectedAssets.length?`Загружено: ${files.map(x=>x.name).join(', ')}`:''; toast('Медиа загружены локально.'); } catch(err){ if(list) list.textContent=''; toast(err.message,true); }
