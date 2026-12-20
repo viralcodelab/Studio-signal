@@ -37,6 +37,15 @@ const OPENROUTER_DEFAULT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b:free';
 const APP_URL = process.env.APP_URL || `http://localhost:${PORT}`;
 const APIFY_MONTHLY_BUDGET_USD = 5;
 const APIFY_MAX_PER_SCAN_USD = 0.05;
+const MOTION_CLIENT_SEARCH_TERMS = [
+  'ищу монтажёра видео',
+  'нужен монтажёр reels',
+  'ищу моушн-дизайнера',
+  'заказать моушн-дизайн',
+  'нужна анимация для рекламы',
+  'ищу аниматора для ролика',
+  'нужно смонтировать видео'
+];
 const THREADS_SCAN_TIMEZONE = process.env.THREADS_SCAN_TIMEZONE || 'Europe/Warsaw';
 const IG_REDIRECT = process.env.INSTAGRAM_REDIRECT_URI || `${APP_URL}/oauth/instagram/callback`;
 const THREADS_REDIRECT = process.env.THREADS_REDIRECT_URI || `${APP_URL}/oauth/threads/callback`;
@@ -106,7 +115,6 @@ function unseal(value) {
 }
 
 const defaults = {
-  keywords: 'монтаж',
   scan_interval_minutes: '480',
   auto_scan: 'true',
   auto_reply: 'true',
@@ -152,7 +160,7 @@ function saveSettings(patch) {
 }
 // Однократно включаем заказанное расписание и меняем старые общие запросы на поиск "монтаж".
 if (internalState('threads_video_scan_v1') !== 'done') {
-  saveSettings({ auto_scan: 'true', keywords: 'монтаж', scan_interval_minutes: '480' });
+  saveSettings({ auto_scan: 'true', scan_interval_minutes: '480' });
   setInternalState('threads_video_scan_v1', 'done');
 }
 if (internalState('threads_auto_reply_v1') !== 'done') {
@@ -185,9 +193,8 @@ async function sendTelegram(text) {
 }
 async function sendScanSummary(scan, autoReplyResult) {
   const autoReplies = typeof autoReplyResult === 'number' ? { sent: autoReplyResult, failed: 0 } : (autoReplyResult || { sent: 0, failed: 0 });
-  const counts = stmt(`SELECT COUNT(*) total,
-    SUM(CASE WHEN status IN ('new','needs_review','draft_reply') THEN 1 ELSE 0 END) awaiting
-    FROM leads WHERE platform='threads'`).get();
+  const rows = qualifiedLeadRows().filter(lead => lead.platform === 'threads');
+  const counts = { total: rows.length, awaiting: rows.filter(lead => ['new','needs_review','draft_reply'].includes(lead.status)).length };
   const budgetLine = scan.budget ? `\nApify за цикл: $${scan.budget.spent.toFixed(2)} / $${scan.budget.limit.toFixed(2)}` : '';
   await sendTelegram(`📊 <b>Скан Threads завершён</b>\nНовых лидов в этом запуске: ${scan.added}\nВсего лидов в базе: ${counts.total || 0}\nОжидают обработки: ${counts.awaiting || 0}\nНерелевантных постов отсеяно: ${scan.rejected || 0}\nАвтокомментариев отправлено: ${autoReplies.sent}\nОшибок автоотправки: ${autoReplies.failed}${budgetLine}`);
 }
@@ -309,12 +316,13 @@ async function graphGet(base, endpoint, fields, accessToken) {
 }
 function normalizeText(s) { return String(s || '').toLocaleLowerCase('ru').replace(/https?:\/\/\S+/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' '); }
 function isVideoEditingRequest(text) {
-  const body = String(text || '');
-  const hasVideoEditingContext = /(?:видео|видеорол|видеомонтаж|ролик|рилс|reels|shorts|клип|моушн|motion\s*design|анимац)/iu.test(body)
-    && /(?:монтаж|монтаж[её]р|монтир|анимац)/iu.test(body);
-  const asksForService = /(?:ищу|ищем|нужен|нужна|нужно|нужны|требуется|требуются|посоветуйте|подскажите|кто\s+(?:может|умеет)|хочу\s+(?:заказать|найти)|заказать|ищет)/iu.test(body);
-  const nonVideoInstallation = /(?:гипсокартон|ремонт|строительств|монтаж\s+(?:мебел|окон|двер|кухн|кондиционер|сантехн|электрик)|сборк[аеи]\s+мебел)/iu.test(body);
-  return hasVideoEditingContext && asksForService && !nonVideoInstallation;
+  const body = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!body) return false;
+  const videoService = /(?:видео|видеорол|видеомонтаж|ролик|рилс|reels|stories|shorts|клип|моушн|motion\s*design|анимац|мульт ролик|рекламн\w*\s+ролик)/iu.test(body);
+  const buyerIntent = /(?:ищу|ищем|нужен|нужна|нужно|нужны|требуется|требуются|заказать|закажу|куплю|ищет|посоветуйте|кто\s+(?:может|умеет|сделает|смонтирует)|есть\s+задач|ищем\s+(?:исполнител|подрядчик|специалист|студию|команду))/iu.test(body);
+  const sellerPromo = /(?:ищу\s+(?:заказ(?:ы|ов)?|клиент(?:а|ов)?|работу)|принимаю\s+заказ|беру\s+заказ|ищу\s+клиентов|пакет(?:ы)?\s+reels|мой\s+прайс|портфолио|услуги\s+(?:монтажа|анимации)|(?:монтирую|смонтирую|делаю|создаю)\s+(?:видео|ролики|reels|рилс|анимаци)|монтаж\s+от\s+\d|от\s+\d[\d\s]*(?:₽|руб|р\b).{0,50}(?:ролик|reels|монтаж)|кому\s+(?:нужен|нужна|нужно|нужны).{0,90}(?:пишите|напишите|обращайтесь))/iu.test(body);
+  const unrelated = /(?:ваканси|зарплат|ищу\s+работу|резюме|курсы?|обучени|репетитор|экзамен|сдам\s+квартир|сниму\s+квартир|ищу\s+(?:мужа|жену|спонсор)|познаком(?:иться|люсь)|гипсокартон|ремонт\s+квартир|строительств|монтаж\s+(?:мебел|окон|двер|кухн|кондиционер|сантехн|электрик)|сборк[аеи]\s+мебел)/iu.test(body);
+  return videoService && buyerIntent && !sellerPromo && !unrelated;
 }
 function extractQualification(text, timestamp) {
   const t = text.toLocaleLowerCase('ru');
@@ -347,6 +355,10 @@ function addLead(item, platform = 'threads') {
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, platform, String(item.id || id), dedupe, item.username || '', text,
       item.permalink || '', item.timestamp || now(), status, q.score, reason, q.need, q.budget, q.timing, now());
   return result.changes ? { added: true, status, score: q.score } : { added: false, status: 'duplicate' };
+}
+function qualifiedLeadRows() {
+  return stmt("SELECT * FROM leads ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'needs_review' THEN 1 ELSE 2 END,score DESC,created_at DESC")
+    .all().filter(lead => lead.platform !== 'threads' || isVideoEditingRequest(lead.text));
 }
 
 async function exchangeThreads(code) {
@@ -409,7 +421,7 @@ async function refreshLongLivedTokens() {
 }
 
 let apifyScanInProgress = false;
-async function scanThreads(keywords) {
+async function scanThreads() {
   if (apifyScanInProgress) throw new Error('Сканирование уже выполняется. Дождитесь его завершения.');
   const apiToken = process.env.APIFY_API_TOKEN;
   if (!apiToken) throw new Error('Добавьте APIFY_API_TOKEN в .env (или Railway Variables) и перезапустите приложение');
@@ -418,10 +430,6 @@ async function scanThreads(keywords) {
     let total = 0, duplicates = 0, rejected = 0;
     const ownThreads = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
     const ownUsername = String(ownThreads?.username || '').replace(/^@/, '').toLocaleLowerCase('en');
-    const rawQuery = String(keywords?.[0] || 'монтаж').trim();
-    const phrase = normalizeText(rawQuery);
-    if (!phrase) throw new Error('Укажите ключевую фразу для поиска.');
-
     // Сверяемся со всем расходом Apify за текущий биллинговый цикл, включая
     // ручные запуски в Console. Резервируем максимум на один поиск.
     const before = await getApifyMonthlyUsage(apiToken);
@@ -434,7 +442,7 @@ async function scanThreads(keywords) {
     try {
       response = await fetchJSON('https://api.apify.com/v2/acts/ownscraper~threads-scraper/run-sync-get-dataset-items?' + new URLSearchParams({ maxTotalChargeUsd: chargeCap.toFixed(2), maxItems: '20', format: 'json' }), {
         method: 'POST', headers: { authorization: `Bearer ${apiToken}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ keywords: [rawQuery], maxPostsPerKeyword: 20, sort: 'recent', since })
+        body: JSON.stringify({ keywords: MOTION_CLIENT_SEARCH_TERMS, maxPostsPerKeyword: 8, sort: 'recent', since })
       }, 240_000);
     } finally {
       // Актуальный отчёт учитывает фактическое списание. Если Apify временно
@@ -457,9 +465,9 @@ async function scanThreads(keywords) {
       const inserted = addLead({ id, text: body, username, permalink: post.url || '', timestamp: post.createdAt || now() });
       if (inserted.added) total++; else duplicates++;
     }
-    addEvent('threads_scan', `Новых: ${total}; дублей: ${duplicates}; неподходящих отфильтровано: ${rejected}`);
+    addEvent('threads_scan', `Новых: ${total}; дублей: ${duplicates}; нерелевантных отфильтровано: ${rejected}; фиксированных запросов: ${MOTION_CLIENT_SEARCH_TERMS.length}`);
     const spent = Number(internalState('apify_usage_usd') || before.spent);
-    return { added: total, duplicates, rejected, searched: 1, keyword: rawQuery, budget: { limit: APIFY_MONTHLY_BUDGET_USD, spent, remaining: Math.max(0, APIFY_MONTHLY_BUDGET_USD - spent) } };
+    return { added: total, duplicates, rejected, searched: MOTION_CLIENT_SEARCH_TERMS.length, keyword: 'заказы для моушн-студии', budget: { limit: APIFY_MONTHLY_BUDGET_USD, spent, remaining: Math.max(0, APIFY_MONTHLY_BUDGET_USD - spent) } };
   } finally {
     apifyScanInProgress = false;
   }
@@ -909,9 +917,10 @@ async function api(req, res, url) {
   if (req.method === 'GET' && route === '/api/bootstrap') {
     const settingObj = Object.fromEntries(stmt('SELECT key,value FROM settings').all().map(r => [r.key, r.value]));
     const apifySpent = Number(internalState('apify_usage_usd') || 0);
-    const leadRows = stmt('SELECT * FROM leads ORDER BY CASE status WHEN \'new\' THEN 0 WHEN \'needs_review\' THEN 1 ELSE 2 END,score DESC,created_at DESC LIMIT 200').all();
+    const allQualifiedLeads = qualifiedLeadRows();
+    const leadRows = allQualifiedLeads.slice(0, 200);
     const contentRows = stmt('SELECT * FROM content ORDER BY updated_at DESC LIMIT 100').all().map(cleanContent);
-    const counts = stmt("SELECT COUNT(*) total, SUM(CASE WHEN status IN ('new','needs_review','draft_reply') THEN 1 ELSE 0 END) open, SUM(CASE WHEN status='replied' THEN 1 ELSE 0 END) replied FROM leads").get();
+    const counts = { total: allQualifiedLeads.length, open: allQualifiedLeads.filter(lead => ['new','needs_review','draft_reply'].includes(lead.status)).length, replied: allQualifiedLeads.filter(lead => lead.status === 'replied').length };
     const events = stmt('SELECT * FROM events ORDER BY id DESC LIMIT 8').all();
     const insightRows = stmt('SELECT * FROM insights ORDER BY collected_at DESC').all().map(x => ({ ...x, metrics: JSON.parse(x.metrics) }));
     return json(res, 200, { settings: settingObj, apifyBudget: { limit: APIFY_MONTHLY_BUDGET_USD, spent: apifySpent, remaining: Math.max(0, APIFY_MONTHLY_BUDGET_USD - apifySpent), cycleStart: internalState('apify_usage_cycle_start_at'), schedule: ['09:00', '15:00', '21:00'], timezone: THREADS_SCAN_TIMEZONE }, threads: publicConnection('threads'), instagram: publicConnection('instagram'), leads: leadRows, content: contentRows, counts, events, insights: insightRows, callbacks: { threads: THREADS_REDIRECT, instagram: IG_REDIRECT }, integrations: { ai: aiProviderStatus(), apifyConfigured: Boolean(process.env.APIFY_API_TOKEN), comfy: setting('comfy_url'), ffmpeg: setting('ffmpeg_path') } });
@@ -938,8 +947,8 @@ async function api(req, res, url) {
   }
   if (req.method === 'POST' && route === '/api/auth/disconnect') { const { provider } = await readBody(req); stmt('DELETE FROM connections WHERE provider=?').run(provider); addEvent('disconnected', provider); return json(res, 200, { ok: true }); }
   if (req.method === 'POST' && route === '/api/threads/scan') {
-    const body = await readBody(req); const keywords = body.keywords || setting('keywords').split(/\r?\n/).map(x => x.trim()).filter(Boolean);
-    const result = await scanThreads(keywords);
+    await readBody(req);
+    const result = await scanThreads();
     const autoReplyResult = await autoReplyQualifiedLeads();
     result.autoReplies = autoReplyResult.sent;
     result.autoReplyErrors = autoReplyResult.failed;
@@ -1096,7 +1105,7 @@ setInterval(() => {
   const slot = currentThreadsScanSlot();
   if (setting('auto_scan') !== 'true' || !process.env.APIFY_API_TOKEN || !slot || internalState('last_auto_scan_slot') === slot || apifyScanInProgress || !stmt('SELECT 1 FROM connections WHERE provider=?').get('threads')) return;
   setInternalState('last_auto_scan_slot', slot);
-  void scanThreads(setting('keywords').split(/\r?\n/).map(x => x.trim()).filter(Boolean))
+  void scanThreads()
     .then(result => {
       return autoReplyQualifiedLeads().then(autoReplyResult => sendScanSummary(result, autoReplyResult));
     })
