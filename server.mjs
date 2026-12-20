@@ -159,6 +159,12 @@ if (internalState('threads_auto_reply_v1') !== 'done') {
   saveSettings({ auto_reply: 'true', auto_reply_daily_cap: '3' });
   setInternalState('threads_auto_reply_v1', 'done');
 }
+// Переходим на ручную отправку через Threads Web Intent: ответ остаётся подготовленным,
+// а публикацию подтверждает пользователь в Threads. API-автоответ доступен отдельно.
+if (internalState('threads_manual_reply_handoff_v1') !== 'done') {
+  saveSettings({ auto_reply: 'false' });
+  setInternalState('threads_manual_reply_handoff_v1', 'done');
+}
 function addEvent(kind, detail = '') { stmt('INSERT INTO events(kind,detail,created_at) VALUES(?,?,?)').run(kind, String(detail).slice(0, 1000), now()); }
 
 async function sendTelegram(text) {
