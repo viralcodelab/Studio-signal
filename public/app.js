@@ -115,7 +115,7 @@ function settingsPage() {
     <div class="grid overview-columns">
       <div class="left-stack">
       <section class="panel"><div class="panel-head"><div><h2>Мониторинг лидов</h2><p>Поисковые фразы и регулярность сканирования</p></div><button class="btn btn-primary btn-small" data-action="save-settings">Сохранить</button></div><div class="form-grid">
-        <div class="form-field full"><label for="keywords">Поисковая фраза</label><textarea class="input" id="keywords" rows="2" placeholder="монтаж">${esc(s.keywords||'монтаж')}</textarea><small>Сканируется первая строка. Запрос «монтаж» помогает найти подходящие посты; в лиды попадут только публикации с явным контекстом видео/Reels/моушн и намерением заказать работу. Монтаж ремонта, мебели и других объектов отбрасывается.</small></div>
+        <div class="form-field full"><label>Что ищет бот</label><div class="callout">Фиксированный поиск заказов для моушн-студии: видеомонтаж, Reels/Shorts, моушн-дизайн и рекламная анимация. Объявления исполнителей, вакансии, обучение и посты не по теме отсекаются автоматически.</div></div>
         <div class="form-field full"><label>Расход и расписание Apify</label><div class="callout ${d.integrations.apifyConfigured?'':'warning'}">API-токен: ${d.integrations.apifyConfigured?'настроен':'не настроен'}. В этом расчётном месяце: $${Number(budget.spent||0).toFixed(2)} из $${Number(budget.limit||5).toFixed(2)}. Остаток: $${Number(budget.remaining||0).toFixed(2)}. Автосканирование: ${budget.schedule.join(', ')} (${esc(budget.timezone)}), один поиск за запуск, максимум $0.05 за скан.</div></div>
         <div class="form-field"><label for="reply-daily-cap">Лимит автоответов в сутки</label><input class="input" id="reply-daily-cap" type="number" min="1" max="3" value="${esc(s.auto_reply_daily_cap||3)}"><small>Не больше 1 комментария за скан и 3 за сутки.</small></div>
         <div class="form-field"><label for="media-base">Публичный HTTPS адрес для медиа</label><input class="input" id="media-base" type="url" placeholder="https://media.example.com" value="${esc(s.public_media_base_url||'')}"><small>Нужен Meta для видео. Можно настроить хранилище/CDN или HTTPS-туннель.</small></div>
@@ -200,7 +200,7 @@ async function handleAction(el) {
   const action = el.dataset.action, id = el.dataset.id;
   if (action === 'scan') {
     const done = busy(el, 'Сканирую…');
-    try { const r = await api('/api/threads/scan', { keywords:undefined }); await reload(); toast(`Скан «${r.keyword}»: ${r.added} лидов; комментариев отправлено: ${r.autoReplies}, ошибок: ${r.autoReplyErrors}. Расход Apify: $${r.budget.spent.toFixed(2)}/$${r.budget.limit.toFixed(2)}.`); }
+    try { const r = await api('/api/threads/scan', {}); await reload(); toast(`Скан «${r.keyword}»: ${r.added} подходящих лидов; комментариев отправлено: ${r.autoReplies}, ошибок: ${r.autoReplyErrors}. Расход Apify: $${r.budget.spent.toFixed(2)}/$${r.budget.limit.toFixed(2)}.`); }
     catch(e){ toast(e.message, true); } finally{done();}
   } else if (action === 'add-lead') {
     const text = prompt('Вставьте текст тестового поста (локальный лид, без отправки в Threads):'); if (!text?.trim()) return;
@@ -265,7 +265,6 @@ async function handleAction(el) {
     const done=busy(el,'Запрашиваю…'); try { const r=await api('/api/analytics/refresh',{}); await reload(); toast(`Метрики обновлены. Постов: ${r.posts}${r.errors.length?`; ошибок: ${r.errors.length}`:''}`); } catch(e){toast(e.message,true);} finally{done();}
   } else if (action === 'save-settings') {
     const patch={
-      keywords:$('#keywords')?.value || state.data.settings.keywords,
       scan_interval_minutes:'480',
       auto_scan:$('#auto-scan')?.checked?'true':'false',
       auto_reply:$('#auto-reply')?.checked?'true':'false',
