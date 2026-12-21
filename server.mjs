@@ -47,7 +47,7 @@ const MOTION_CLIENT_SEARCH_TERMS = [
   'нужна персонажная анимация'
 ];
 const MIN_LEAD_BUDGET_RUB = 30000;
-const THREADS_SCAN_TIMEZONE = process.env.THREADS_SCAN_TIMEZONE || 'Europe/Warsaw';
+const THREADS_SCAN_TIMEZONE = process.env.THREADS_SCAN_TIMEZONE || 'Europe/Moscow';
 const IG_REDIRECT = process.env.INSTAGRAM_REDIRECT_URI || `${APP_URL}/oauth/instagram/callback`;
 const THREADS_REDIRECT = process.env.THREADS_REDIRECT_URI || `${APP_URL}/oauth/threads/callback`;
 
@@ -122,6 +122,10 @@ function unseal(value) {
 const defaults = {
   scan_interval_minutes: '480',
   auto_scan: 'true',
+  scan_time_1: '09:00',
+  scan_time_2: '14:00',
+  scan_time_3: '19:00',
+  scan_timezone: THREADS_SCAN_TIMEZONE,
   auto_reply: 'true',
   auto_reply_daily_cap: '3',
   approval_required: 'true',
@@ -158,6 +162,14 @@ function setInternalState(key, value) {
   stmt('INSERT INTO app_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, String(value));
 }
 function saveSettings(patch) {
+  const scheduleKeys = ['scan_time_1', 'scan_time_2', 'scan_time_3', 'scan_timezone'];
+  if (scheduleKeys.some(key => Object.hasOwn(patch, key))) {
+    const times = scheduleKeys.slice(0, 3).map(key => String(patch[key] ?? setting(key)));
+    if (times.some(time => !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) || new Set(times).size !== 3) throw new Error('Укажите три разных времени в формате ЧЧ:ММ.');
+    const timezone = String(patch.scan_timezone ?? setting('scan_timezone'));
+    try { new Intl.DateTimeFormat('en-GB', { timeZone: timezone }).format(); }
+    catch { throw new Error('Укажите корректный часовой пояс, например Europe/Moscow.'); }
+  }
   for (const [key, value] of Object.entries(patch)) {
     if (!(key in defaults)) continue;
     stmt('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, String(value));
@@ -944,7 +956,7 @@ async function api(req, res, url) {
     const counts = { total: allQualifiedLeads.length, open: allQualifiedLeads.filter(lead => ['new','needs_review','draft_reply'].includes(lead.status)).length, replied: allQualifiedLeads.filter(lead => lead.status === 'replied').length };
     const events = stmt('SELECT * FROM events ORDER BY id DESC LIMIT 8').all();
     const insightRows = stmt('SELECT * FROM insights ORDER BY collected_at DESC').all().map(x => ({ ...x, metrics: JSON.parse(x.metrics) }));
-    return json(res, 200, { settings: settingObj, apifyBudget: { limit: APIFY_MONTHLY_BUDGET_USD, spent: apifySpent, remaining: Math.max(0, APIFY_MONTHLY_BUDGET_USD - apifySpent), cycleStart: internalState('apify_usage_cycle_start_at'), schedule: ['09:00', '15:00', '21:00'], timezone: THREADS_SCAN_TIMEZONE }, threads: publicConnection('threads'), instagram: publicConnection('instagram'), leads: leadRows, content: contentRows, counts, events, insights: insightRows, callbacks: { threads: THREADS_REDIRECT, instagram: IG_REDIRECT }, integrations: { ai: aiProviderStatus(), apifyConfigured: Boolean(process.env.APIFY_API_TOKEN), comfy: setting('comfy_url'), ffmpeg: setting('ffmpeg_path') } });
+    return json(res, 200, { settings: settingObj, apifyBudget: { limit: APIFY_MONTHLY_BUDGET_USD, spent: apifySpent, remaining: Math.max(0, APIFY_MONTHLY_BUDGET_USD - apifySpent), cycleStart: internalState('apify_usage_cycle_start_at'), schedule: ['scan_time_1', 'scan_time_2', 'scan_time_3'].map(setting), timezone: setting('scan_timezone') }, threads: publicConnection('threads'), instagram: publicConnection('instagram'), leads: leadRows, content: contentRows, counts, events, insights: insightRows, callbacks: { threads: THREADS_REDIRECT, instagram: IG_REDIRECT }, integrations: { ai: aiProviderStatus(), apifyConfigured: Boolean(process.env.APIFY_API_TOKEN), comfy: setting('comfy_url'), ffmpeg: setting('ffmpeg_path') } });
   }
   if (req.method === 'POST' && route === '/api/settings') { saveSettings(await readBody(req)); addEvent('settings_updated'); return json(res, 200, { ok: true }); }
   if (req.method === 'POST' && route === '/api/telegram/test') {
@@ -1129,15 +1141,16 @@ async function scheduledWorker() {
 setInterval(() => { void scheduledWorker(); void refreshLongLivedTokens(); }, 60_000).unref();
 function currentThreadsScanSlot(date = new Date()) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
-    timeZone: THREADS_SCAN_TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+    timeZone: setting('scan_timezone'), year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
   }).formatToParts(date).map(part => [part.type, part.value]));
-  if (parts.minute !== '00' || !['09', '15', '21'].includes(parts.hour)) return '';
-  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:00`;
+  const time = `${parts.hour}:${parts.minute}`;
+  if (!['scan_time_1', 'scan_time_2', 'scan_time_3'].some(key => setting(key) === time)) return '';
+  return `${setting('scan_timezone')}|${parts.year}-${parts.month}-${parts.day}T${time}`;
 }
 setInterval(() => {
   const slot = currentThreadsScanSlot();
-  if (setting('auto_scan') !== 'true' || !process.env.APIFY_API_TOKEN || !slot || internalState('last_auto_scan_slot') === slot || apifyScanInProgress || !stmt('SELECT 1 FROM connections WHERE provider=?').get('threads')) return;
+  if (setting('auto_scan') !== 'true' || !process.env.APIFY_API_TOKEN || !slot || internalState('last_auto_scan_slot') === slot || apifyScanInProgress) return;
   setInternalState('last_auto_scan_slot', slot);
   void scanThreads()
     .then(result => {
@@ -1147,7 +1160,7 @@ setInterval(() => {
       addEvent('auto_scan_error', e.message);
       sendTelegram(`❌ <b>Ошибка авто-скана:</b> ${e.message}`);
     });
-}, 60_000).unref();
+}, 15_000).unref();
 
 /** Недельный генератор контента: Пн/Ср/Пт в 10:00 локального времени */
 let lastWeeklyGen = 0;
