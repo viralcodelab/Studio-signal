@@ -38,14 +38,15 @@ const APP_URL = process.env.APP_URL || `http://localhost:${PORT}`;
 const APIFY_MONTHLY_BUDGET_USD = 5;
 const APIFY_MAX_PER_SCAN_USD = 0.05;
 const MOTION_CLIENT_SEARCH_TERMS = [
-  'ищу монтажёра видео',
-  'нужен монтажёр reels',
   'ищу моушн-дизайнера',
-  'заказать моушн-дизайн',
-  'нужна анимация для рекламы',
-  'ищу аниматора для ролика',
-  'нужно смонтировать видео'
+  'заказать 3D анимацию',
+  'нужна 2D анимация',
+  'ищу студию для рекламного ролика',
+  'нужен ИИ ролик',
+  'анимация для LED экранов',
+  'нужна персонажная анимация'
 ];
+const MIN_LEAD_BUDGET_RUB = 30000;
 const THREADS_SCAN_TIMEZONE = process.env.THREADS_SCAN_TIMEZONE || 'Europe/Warsaw';
 const IG_REDIRECT = process.env.INSTAGRAM_REDIRECT_URI || `${APP_URL}/oauth/instagram/callback`;
 const THREADS_REDIRECT = process.env.THREADS_REDIRECT_URI || `${APP_URL}/oauth/threads/callback`;
@@ -72,6 +73,10 @@ db.exec(`
     timing TEXT NOT NULL DEFAULT '', reply_draft TEXT NOT NULL DEFAULT '',
     sent_reply TEXT NOT NULL DEFAULT '', auto_reply_attempted_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     UNIQUE(platform, external_id), UNIQUE(platform, dedupe_key)
+  );
+  CREATE TABLE IF NOT EXISTS dismissed_leads (
+    platform TEXT NOT NULL, external_id TEXT NOT NULL, dedupe_key TEXT NOT NULL,
+    PRIMARY KEY(platform, external_id), UNIQUE(platform, dedupe_key)
   );
   CREATE TABLE IF NOT EXISTS content (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, concept TEXT NOT NULL DEFAULT '',
@@ -315,21 +320,35 @@ async function graphGet(base, endpoint, fields, accessToken) {
   return fetchJSON(graphUrl(base, endpoint, { ...fields, access_token: accessToken }));
 }
 function normalizeText(s) { return String(s || '').toLocaleLowerCase('ru').replace(/https?:\/\/\S+/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' '); }
+function rubleBudget(text) {
+  const body = String(text || '').replace(/\u00a0/g, ' ');
+  const amounts = /(\d{1,3}(?: \d{3})+|\d+(?:[.,]\d+)?)\s*(тыс\.?|тысяч(?:а|и)?|[кk])?\s*(?:[–—-]\s*(\d{1,3}(?: \d{3})+|\d+(?:[.,]\d+)?)\s*(тыс\.?|тысяч(?:а|и)?|[кk])?\s*)?(₽|руб(?:лей|ля|ль)?\.?|р\.?(?!\p{L})|RUB)(?!\p{L})/giu;
+  const value = (n, unit) => Number(n.replace(/ /g, '').replace(/([.,])(\d{3})$/, '$2').replace(',', '.')) * (unit ? 1000 : 1);
+  const found = [];
+  for (const match of body.matchAll(amounts)) {
+    const before = body.slice(Math.max(0, match.index - 35), match.index);
+    if (/(?:до|не\s+более|максимум)\s*$/iu.test(before)) continue;
+    if (/^\s*(?:за\s+(?:секунд|минут|час|кадр)|\/(?:сек|мин|час|кадр))/iu.test(body.slice(match.index + match[0].length))) continue;
+    const minimum = value(match[1], match[2] || match[4]);
+    if (Number.isFinite(minimum) && minimum > 0) found.push({ minimum, label: match[0].trim(), explicit: /бюджет|выдел|смет|за\s+проект/iu.test(before) });
+  }
+  return found.find(x => x.explicit) || found[0] || null;
+}
 function isVideoEditingRequest(text) {
   const body = String(text || '').replace(/\s+/g, ' ').trim();
   if (!body) return false;
-  const videoService = /(?:видео|видеорол|видеомонтаж|ролик|рилс|reels|stories|shorts|клип|моушн|motion\s*design|анимац|мульт ролик|рекламн\w*\s+ролик)/iu.test(body);
+  const videoService = /(?:моушн|моушен|motion\s*(?:design|animation)|(?:2d|3d|2д|3д)[\s-]*(?:анимац|мульт|моушн|моушен)|персонажн\w*\s+анимац|(?:ии|ai)[\s-]*(?:ролик|видео|анимац)|(?:ролик|видео|анимац).{0,35}(?:ии\b|нейросет|led|л[еэ]д)|(?:led|л[еэ]д)[\s-]*(?:экран|панел)|рекламн\w*\s+(?:ролик|анимац)|видеоролик|видеомонтаж|монтаж\s+(?:видео|ролик|рилс|reels)|(?:видео|ролик|рилс|reels|shorts)\s+(?:для|на|под))/iu.test(body);
   const buyerIntent = /(?:ищу|ищем|нужен|нужна|нужно|нужны|требуется|требуются|заказать|закажу|куплю|ищет|посоветуйте|кто\s+(?:может|умеет|сделает|смонтирует)|есть\s+задач|ищем\s+(?:исполнител|подрядчик|специалист|студию|команду))/iu.test(body);
   const sellerPromo = /(?:ищу\s+(?:заказ(?:ы|ов)?|клиент(?:а|ов)?|работу)|принимаю\s+заказ|беру\s+заказ|ищу\s+клиентов|пакет(?:ы)?\s+reels|мой\s+прайс|портфолио|услуги\s+(?:монтажа|анимации)|(?:монтирую|смонтирую|делаю|создаю)\s+(?:видео|ролики|reels|рилс|анимаци)|монтаж\s+от\s+\d|от\s+\d[\d\s]*(?:₽|руб|р\b).{0,50}(?:ролик|reels|монтаж)|кому\s+(?:нужен|нужна|нужно|нужны).{0,90}(?:пишите|напишите|обращайтесь))/iu.test(body);
   const unrelated = /(?:ваканси|зарплат|ищу\s+работу|резюме|курсы?|обучени|репетитор|экзамен|сдам\s+квартир|сниму\s+квартир|ищу\s+(?:мужа|жену|спонсор)|познаком(?:иться|люсь)|гипсокартон|ремонт\s+квартир|строительств|монтаж\s+(?:мебел|окон|двер|кухн|кондиционер|сантехн|электрик)|сборк[аеи]\s+мебел)/iu.test(body);
-  return videoService && buyerIntent && !sellerPromo && !unrelated;
+  return videoService && buyerIntent && !sellerPromo && !unrelated && (rubleBudget(body)?.minimum || 0) >= MIN_LEAD_BUDGET_RUB;
 }
 function extractQualification(text, timestamp) {
   const t = text.toLocaleLowerCase('ru');
   const ageHours = Math.max(0, (Date.now() - new Date(timestamp || now()).getTime()) / 3_600_000);
   const freshness = Math.max(0, Math.round(25 - ageHours / 4));
   const needMatch = text.match(/(?:нужен|нужна|нужно|ищу|интересует|требуется|хочу|посоветуйте|подскажите|кто\s+(?:может|умеет))\s+[^.!?\n]{2,100}/iu);
-  const budgetMatch = text.match(/(?:\d[\d\s.,]{2,}\s*(?:₽|руб(?:лей|ля)?|р\.?|\$|€)|бюджет[^.!?\n]{0,50})/iu);
+  const budgetMatch = rubleBudget(text);
   const timingMatch = text.match(/(?:срочно|сегодня|на этой неделе|на следующей неделе|через\s+недел|в течение\s+\d+\s*(?:дн|нед|мес)|до\s+(?:конца|\d|понедельник|вторник|среды|четверга|пятницы|субботы|воскресенья|пн|вт|ср|чт|пт|сб|вс)|к\s+\d{1,2})[^.!?\n]*/iu);
   let score = freshness;
   if (needMatch) score += 25;
@@ -341,12 +360,13 @@ function extractQualification(text, timestamp) {
   if (!needMatch) missing.push('задача неясна');
   if (!budgetMatch) missing.push('бюджет не указан');
   if (!timingMatch) missing.push('сроки не указаны');
-  return { score, need: needMatch?.[0] || '', budget: budgetMatch?.[0] || '', timing: timingMatch?.[0] || '', reason: `${freshness ? 'свежий пост' : 'старый пост'}; ${missing.length ? `уточнить: ${missing.join(', ')}` : 'задача, бюджет и сроки указаны'}`, needsHuman: missing.length > 0 };
+  return { score, need: needMatch?.[0] || '', budget: budgetMatch?.label || '', timing: timingMatch?.[0] || '', reason: `${freshness ? 'свежий пост' : 'старый пост'}; ${missing.length ? `уточнить: ${missing.join(', ')}` : 'задача, бюджет и сроки указаны'}`, needsHuman: missing.length > 0 };
 }
 function addLead(item, platform = 'threads') {
   const text = item.text || '';
   const dedupe = crypto.createHash('sha256').update(`${String(item.username || '').toLowerCase()}|${normalizeText(text)}`).digest('hex');
   const q = extractQualification(text, item.timestamp);
+  if (stmt('SELECT 1 FROM dismissed_leads WHERE platform=? AND (external_id=? OR dedupe_key=?)').get(platform, String(item.id || ''), dedupe)) return { added: false, status: 'dismissed' };
   const id = uuid();
   const sensitive = /медицин|лечени|диагноз|болезн|кредит|ипотек|долг|инвести|юрид|адвокат|преступлен|судеб|психолог|насили|дискримин|увольн|пособи/i.test(text);
   const status = q.needsHuman || sensitive ? 'needs_review' : 'new';
@@ -358,7 +378,8 @@ function addLead(item, platform = 'threads') {
 }
 function qualifiedLeadRows() {
   return stmt("SELECT * FROM leads ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'needs_review' THEN 1 ELSE 2 END,score DESC,created_at DESC")
-    .all().filter(lead => lead.platform !== 'threads' || isVideoEditingRequest(lead.text));
+    .all().filter(lead => isVideoEditingRequest(lead.text))
+    .map(lead => ({ ...lead, budget: rubleBudget(lead.text)?.label || '' }));
 }
 
 async function exchangeThreads(code) {
@@ -967,6 +988,19 @@ async function api(req, res, url) {
   }
   if (req.method === 'POST' && route === '/api/leads/update') {
     const b = await readBody(req); stmt('UPDATE leads SET status=?,need=?,budget=?,timing=?,outcome=?,updated_at=? WHERE id=?').run(b.status, b.need || '', b.budget || '', b.timing || '', b.outcome || '', now(), b.id); return json(res, 200, { ok: true });
+  }
+  if (req.method === 'POST' && route === '/api/leads/delete') {
+    const { id } = await readBody(req);
+    const lead = stmt('SELECT platform,external_id,dedupe_key FROM leads WHERE id=?').get(id);
+    if (!lead) throw new Error('Лид не найден');
+    db.exec('BEGIN');
+    try {
+      stmt('INSERT OR IGNORE INTO dismissed_leads(platform,external_id,dedupe_key) VALUES(?,?,?)').run(lead.platform, lead.external_id, lead.dedupe_key);
+      stmt('DELETE FROM leads WHERE id=?').run(id);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+    addEvent('lead_deleted');
+    return json(res, 200, { ok: true });
   }
   if (req.method === 'POST' && route === '/api/leads/send') {
     const { id, reply } = await readBody(req); const lead = stmt('SELECT * FROM leads WHERE id=?').get(id); if (!lead) throw new Error('Лид не найден');
