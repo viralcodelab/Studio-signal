@@ -119,7 +119,7 @@ function settingsPage() {
     <div class="grid overview-columns">
       <div class="left-stack">
       <section class="panel"><div class="panel-head"><div><h2>Мониторинг лидов</h2><p>Поисковые фразы и регулярность сканирования</p></div><button class="btn btn-primary btn-small" data-action="save-settings">Сохранить</button></div><div class="form-grid">
-        <div class="form-field full"><label>Что ищет бот</label><div class="callout">Фиксированный поиск заказов для моушн-студии: видеомонтаж, Reels/Shorts, моушн-дизайн и рекламная анимация. Объявления исполнителей, вакансии, обучение и посты не по теме отсекаются автоматически.</div></div>
+        <div class="form-field full"><label>Что ищет бот</label><div class="callout">Заказы на ИИ-ролики, 2D и 3D анимацию, моушн-дизайн, персонажную анимацию и видео для LED-экранов. В лиды попадают запросы с указанным бюджетом от 30 000 ₽. Объявления исполнителей и посты без подходящего бюджета отсекаются.</div></div>
         <div class="form-field full"><label>Расход и расписание Apify</label><div class="callout ${d.integrations.apifyConfigured?'':'warning'}">API-токен: ${d.integrations.apifyConfigured?'настроен':'не настроен'}. В этом расчётном месяце: $${Number(budget.spent||0).toFixed(2)} из $${Number(budget.limit||5).toFixed(2)}. Остаток: $${Number(budget.remaining||0).toFixed(2)}. Автосканирование: ${budget.schedule.join(', ')} (${esc(budget.timezone)}), один поиск за запуск, максимум $0.05 за скан.</div></div>
         <div class="form-field"><label for="reply-daily-cap">Лимит автоответов в сутки</label><input class="input" id="reply-daily-cap" type="number" min="1" max="3" value="${esc(s.auto_reply_daily_cap||3)}"><small>Не больше 1 комментария за скан и 3 за сутки.</small></div>
         <div class="form-field"><label for="media-base">Публичный HTTPS адрес для медиа</label><input class="input" id="media-base" type="url" placeholder="https://media.example.com" value="${esc(s.public_media_base_url||'')}"><small>Нужен Meta для видео. Можно настроить хранилище/CDN или HTTPS-туннель.</small></div>
@@ -175,6 +175,12 @@ async function openLead(id) {
   dialog.innerHTML = `<div class="modal-head"><div><div class="eyebrow">Карточка лида · ${esc(relative(lead.created_at))}</div><h2>@${esc(lead.username||'thread-user')}</h2><p>${esc(lead.platform)} · приоритет ${Number(lead.score)}/100</p></div><button class="modal-close" data-close="lead-dialog" aria-label="Закрыть">×</button></div>
     <div class="modal-body"><div class="detail-meta">${badge(lead.status)}<span class="platform-badge">${esc(lead.reason)}</span>${lead.permalink?`<a class="platform-badge" href="${esc(lead.permalink)}" target="_blank" rel="noreferrer">Открыть исходный пост ↗</a>`:''}</div><div class="detail-text">${esc(lead.text)}</div><div style="height:14px"></div><div class="form-grid"><div class="form-field"><label for="lead-need">Задача</label><input id="lead-need" class="input" value="${esc(lead.need)}" placeholder="Уточнить, что требуется"></div><div class="form-field"><label for="lead-budget">Бюджет</label><input id="lead-budget" class="input" value="${esc(lead.budget)}" placeholder="Не делать предположений"></div><div class="form-field"><label for="lead-timing">Сроки</label><input id="lead-timing" class="input" value="${esc(lead.timing)}" placeholder="Когда нужна услуга"></div><div class="form-field"><label for="lead-status">Дальнейшее действие</label><select id="lead-status" class="input"><option value="new" ${lead.status==='new'?'selected':''}>Оставить активным</option><option value="needs_review" ${lead.status==='needs_review'?'selected':''}>Нужно уточнить</option><option value="handoff" ${lead.status==='handoff'?'selected':''}>Передать человеку</option></select></div><div class="form-field"><label for="lead-outcome">Результат (для аналитики)</label><select id="lead-outcome" class="input">${outcomes.map(v=>`<option value="${v}" ${lead.outcome===v?'selected':''}>${outcomeLabels[v]}</option>`).join('')}</select></div><div class="form-field full"><label for="lead-reply">Черновик комментария</label><textarea id="lead-reply" class="input" rows="3" placeholder="Создайте ответ и проверьте тон перед отправкой">${esc(lead.reply_draft || '')}</textarea><small>Для лида, где не хватает задачи, бюджета или сроков, задайте уточнение либо передайте человеку. Ответ отправляется только по нажатию кнопки.</small></div></div></div>
     <div class="modal-footer"><button class="btn btn-small" data-action="save-lead" data-id="${esc(lead.id)}">Сохранить карточку</button><div class="modal-actions"><button class="btn btn-small" data-action="handoff-lead" data-id="${esc(lead.id)}">Передать человеку</button><button class="btn btn-small" data-action="draft-reply" data-id="${esc(lead.id)}">Сгенерировать ответ</button><button class="btn btn-primary btn-small" data-action="compose-reply" data-id="${esc(lead.id)}">Открыть ответ в Threads ↗</button></div></div>`;
+  const deleteButton = document.createElement('button');
+  deleteButton.className = 'btn btn-danger btn-small';
+  deleteButton.textContent = 'Удалить лид';
+  deleteButton.dataset.action = 'delete-lead';
+  deleteButton.dataset.id = lead.id;
+  dialog.querySelector('.modal-footer').prepend(deleteButton);
   dialog.showModal();
 }
 
@@ -206,6 +212,9 @@ async function handleAction(el) {
     const done = busy(el, 'Сканирую…');
     try { const r = await api('/api/threads/scan', {}); await reload(); toast(`Скан «${r.keyword}»: ${r.added} подходящих лидов; комментариев отправлено: ${r.autoReplies}, ошибок: ${r.autoReplyErrors}. Расход Apify: $${r.budget.spent.toFixed(2)}/$${r.budget.limit.toFixed(2)}.`); }
     catch(e){ toast(e.message, true); } finally{done();}
+  } else if (action === 'delete-lead') {
+    if (!confirm('Удалить лид? Он больше не появится при повторном сканировании.')) return;
+    try { await api('/api/leads/delete',{id}); await reload(); toast('Лид удалён.'); } catch(e) { toast(e.message,true); }
   } else if (action === 'add-lead') {
     const text = prompt('Вставьте текст тестового поста (локальный лид, без отправки в Threads):'); if (!text?.trim()) return;
     try { await api('/api/leads/import',{text}); await reload(); toast('Тестовый лид добавлен. У него нет ID исходного поста для отправки ответа.'); } catch(e){toast(e.message,true);}
