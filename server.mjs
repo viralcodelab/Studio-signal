@@ -36,6 +36,7 @@ const OPENROUTER_BASE = (process.env.OPENROUTER_BASE_URL || 'https://openrouter.
 const OPENROUTER_DEFAULT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b:free';
 const APP_URL = process.env.APP_URL || `http://localhost:${PORT}`;
 const APIFY_MONTHLY_BUDGET_USD = 5;
+const APIFY_WARNING_USD = 4;
 const APIFY_MAX_PER_SCAN_USD = 0.05;
 const MOTION_CLIENT_SEARCH_TERMS = [
   'ищу моушн-дизайнера',
@@ -122,6 +123,7 @@ function unseal(value) {
 const defaults = {
   scan_interval_minutes: '480',
   auto_scan: 'true',
+  scan_mode: 'interval5',
   scan_time_1: '09:00',
   scan_time_2: '14:00',
   scan_time_3: '19:00',
@@ -162,6 +164,7 @@ function setInternalState(key, value) {
   stmt('INSERT INTO app_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, String(value));
 }
 function saveSettings(patch) {
+  if (Object.hasOwn(patch, 'scan_mode') && !['interval5', 'interval10', 'daily'].includes(String(patch.scan_mode))) throw new Error('Выберите режим сканирования.');
   const scheduleKeys = ['scan_time_1', 'scan_time_2', 'scan_time_3', 'scan_timezone'];
   if (scheduleKeys.some(key => Object.hasOwn(patch, key))) {
     const times = scheduleKeys.slice(0, 3).map(key => String(patch[key] ?? setting(key)));
@@ -174,6 +177,10 @@ function saveSettings(patch) {
     if (!(key in defaults)) continue;
     stmt('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, String(value));
   }
+}
+if (internalState('threads_scan_interval5_v1') !== 'done') {
+  saveSettings({ scan_mode: 'interval5', auto_scan: 'true' });
+  setInternalState('threads_scan_interval5_v1', 'done');
 }
 // Однократно включаем заказанное расписание и меняем старые общие запросы на поиск "монтаж".
 if (internalState('threads_video_scan_v1') !== 'done') {
@@ -211,12 +218,30 @@ async function sendTelegram(text, options = {}) {
     if (options.throwOnError) throw new Error(message);
   }
 }
+async function notifyScanError(error) {
+  if (error.code === 'APIFY_BUDGET_LIMIT') return;
+  const detail = String(error.message || 'Неизвестная ошибка')
+    .replaceAll(process.env.APIFY_API_TOKEN || '\u0000', '[скрыто]')
+    .replace(/[&<>]/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;' })[ch]).slice(0, 1000);
+  await sendTelegram('❌ <b>Ошибка сканирования Threads</b>\n' + detail);
+}
 async function sendScanSummary(scan, autoReplyResult) {
+  if (!scan.added) return;
+  const escapeHtml = value => String(value || '').replace(/[&<>"']/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[ch]);
+  const leadLines = (scan.newLeads || []).slice(0, 5).map(lead => {
+    let url = '';
+    try {
+      const parsed = new URL(lead.permalink);
+      if (parsed.protocol === 'https:' && ['threads.com', 'www.threads.com', 'threads.net', 'www.threads.net'].includes(parsed.hostname)) url = parsed.href;
+    } catch {}
+    const name = escapeHtml(lead.username ? '@' + lead.username : 'Пост Threads');
+    return (url ? '<a href="' + escapeHtml(url) + '">' + name + '</a>' : name) + ' — ' + escapeHtml(lead.text.slice(0, 120));
+  }).join('\n');
   const autoReplies = typeof autoReplyResult === 'number' ? { sent: autoReplyResult, failed: 0 } : (autoReplyResult || { sent: 0, failed: 0 });
   const rows = qualifiedLeadRows().filter(lead => lead.platform === 'threads');
   const counts = { total: rows.length, awaiting: rows.filter(lead => ['new','needs_review','draft_reply'].includes(lead.status)).length };
   const budgetLine = scan.budget ? `\nApify за цикл: $${scan.budget.spent.toFixed(2)} / $${scan.budget.limit.toFixed(2)}` : '';
-  await sendTelegram(`📊 <b>Скан Threads завершён</b>\nНовых лидов в этом запуске: ${scan.added}\nВсего лидов в базе: ${counts.total || 0}\nОжидают обработки: ${counts.awaiting || 0}\nНерелевантных постов отсеяно: ${scan.rejected || 0}\nАвтокомментариев отправлено: ${autoReplies.sent}\nОшибок автоотправки: ${autoReplies.failed}${budgetLine}`);
+await sendTelegram(`📊 <b>Скан Threads завершён</b>\nНовых лидов в этом запуске: ${scan.added}\nВсего лидов в базе: ${counts.total || 0}\nОжидают обработки: ${counts.awaiting || 0}\nНерелевантных постов отсеяно: ${scan.rejected || 0}\nАвтокомментариев отправлено: ${autoReplies.sent}\nОшибок автоотправки: ${autoReplies.failed}${budgetLine}${leadLines ? '\n\n' + leadLines : ''}`);
 }
 function publicConnection(provider) {
   const c = stmt('SELECT user_id,username,expires_at,updated_at FROM connections WHERE provider=?').get(provider);
@@ -319,6 +344,15 @@ async function getApifyMonthlyUsage(apiToken) {
   const cycleStart = data.usageCycle?.startAt || '';
   setInternalState('apify_usage_usd', spent.toFixed(4));
   setInternalState('apify_usage_cycle_start_at', cycleStart);
+  if (spent >= APIFY_WARNING_USD) {
+    const cycle = cycleStart || new Date().toISOString().slice(0, 7);
+    if (internalState('apify_warning_cycle') !== cycle && (setting('telegram_bot_token') || process.env.TELEGRAM_BOT_TOKEN) && (setting('telegram_chat_id') || process.env.TELEGRAM_CHAT_ID)) {
+      try {
+        await sendTelegram(`⚠️ <b>Расход Apify достиг $${APIFY_WARNING_USD.toFixed(2)}</b>\nПотрачено $${spent.toFixed(2)} из $${APIFY_MONTHLY_BUDGET_USD.toFixed(2)} за расчётный цикл.`, { throwOnError: true });
+        setInternalState('apify_warning_cycle', cycle);
+      } catch { /* Повторим уведомление при следующей проверке расхода. */ }
+    }
+  }
   return { spent, cycleStart };
 }
 function paramsForm(obj) { return new URLSearchParams(Object.entries(obj).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [k, String(v)])); }
@@ -464,6 +498,7 @@ async function scanThreads() {
   apifyScanInProgress = true;
   try {
     let total = 0, duplicates = 0, rejected = 0;
+    const newLeads = [];
     const ownThreads = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
     const ownUsername = String(ownThreads?.username || '').replace(/^@/, '').toLocaleLowerCase('en');
     // Сверяемся со всем расходом Apify за текущий биллинговый цикл, включая
@@ -471,7 +506,12 @@ async function scanThreads() {
     const before = await getApifyMonthlyUsage(apiToken);
     const remaining = Math.max(0, APIFY_MONTHLY_BUDGET_USD - before.spent);
     const chargeCap = Math.floor(Math.min(APIFY_MAX_PER_SCAN_USD, remaining) * 100) / 100;
-    if (chargeCap < 0.01) throw new Error(`Месячный лимит Apify почти исчерпан: $${before.spent.toFixed(2)} из $${APIFY_MONTHLY_BUDGET_USD.toFixed(2)}. Автосканирование остановлено до нового расчётного месяца.`);
+    if (chargeCap < 0.01) {
+      const error = new Error(`Месячный лимит Apify почти исчерпан: $${before.spent.toFixed(2)} из $${APIFY_MONTHLY_BUDGET_USD.toFixed(2)}.`);
+      error.code = 'APIFY_BUDGET_LIMIT';
+      error.cycle = before.cycleStart || new Date().toISOString().slice(0, 7);
+      throw error;
+    }
 
     const since = new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
     let response;
@@ -499,11 +539,14 @@ async function scanThreads() {
       if ((ownThreads?.user_id && authorId === String(ownThreads.user_id)) || (ownUsername && normalizedAuthor === ownUsername)) { rejected++; continue; }
       if (!isVideoEditingRequest(body)) { rejected++; continue; }
       const inserted = addLead({ id, text: body, username, permalink: post.url || '', timestamp: post.createdAt || now() });
-      if (inserted.added) total++; else duplicates++;
+      if (inserted.added) {
+        total++;
+        newLeads.push({ username, permalink: post.url || '', text: body });
+      } else duplicates++;
     }
     addEvent('threads_scan', `Новых: ${total}; дублей: ${duplicates}; нерелевантных отфильтровано: ${rejected}; фиксированных запросов: ${MOTION_CLIENT_SEARCH_TERMS.length}`);
     const spent = Number(internalState('apify_usage_usd') || before.spent);
-    return { added: total, duplicates, rejected, searched: MOTION_CLIENT_SEARCH_TERMS.length, keyword: 'заказы для моушн-студии', budget: { limit: APIFY_MONTHLY_BUDGET_USD, spent, remaining: Math.max(0, APIFY_MONTHLY_BUDGET_USD - spent) } };
+    return { added: total, newLeads, duplicates, rejected, searched: MOTION_CLIENT_SEARCH_TERMS.length, keyword: 'заказы для моушн-студии', budget: { limit: APIFY_MONTHLY_BUDGET_USD, spent, remaining: Math.max(0, APIFY_MONTHLY_BUDGET_USD - spent) } };
   } finally {
     apifyScanInProgress = false;
   }
@@ -990,8 +1033,15 @@ async function api(req, res, url) {
   if (req.method === 'POST' && route === '/api/auth/disconnect') { const { provider } = await readBody(req); stmt('DELETE FROM connections WHERE provider=?').run(provider); addEvent('disconnected', provider); return json(res, 200, { ok: true }); }
   if (req.method === 'POST' && route === '/api/threads/scan') {
     await readBody(req);
-    const result = await scanThreads();
-    const autoReplyResult = await autoReplyQualifiedLeads();
+    const result = await scanThreads().catch(async error => {
+      addEvent('scan_error', error.message);
+      await notifyScanError(error);
+      throw error;
+    });
+    const autoReplyResult = await autoReplyQualifiedLeads().catch(error => {
+      addEvent('auto_reply_error', error.message);
+      return { sent: 0, failed: 1 };
+    });
     result.autoReplies = autoReplyResult.sent;
     result.autoReplyErrors = autoReplyResult.failed;
     await sendScanSummary(result, autoReplyResult);
@@ -1149,6 +1199,12 @@ async function scheduledWorker() {
 }
 setInterval(() => { void scheduledWorker(); void refreshLongLivedTokens(); }, 60_000).unref();
 function currentThreadsScanSlot(date = new Date()) {
+  if (setting('scan_mode') === 'interval5') {
+    return 'interval5|' + Math.floor(date.getTime() / 300_000);
+  }
+  if (setting('scan_mode') === 'interval10') {
+    return 'interval10|' + Math.floor(date.getTime() / 600_000);
+  }
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
     timeZone: setting('scan_timezone'), year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
@@ -1163,11 +1219,23 @@ setInterval(() => {
   setInternalState('last_auto_scan_slot', slot);
   void scanThreads()
     .then(result => {
-      return autoReplyQualifiedLeads().then(autoReplyResult => sendScanSummary(result, autoReplyResult));
+      return autoReplyQualifiedLeads().catch(error => {
+        addEvent('auto_reply_error', error.message);
+        return { sent: 0, failed: 1 };
+      }).then(autoReplyResult => {
+        return sendScanSummary(result, autoReplyResult);
+      });
     })
     .catch(e => {
+      if (e.code === 'APIFY_BUDGET_LIMIT') {
+        if (internalState('apify_limit_cycle') !== e.cycle) {
+          setInternalState('apify_limit_cycle', e.cycle);
+          addEvent('auto_scan_budget_limit', e.message);
+        }
+        return;
+      }
       addEvent('auto_scan_error', e.message);
-      sendTelegram(`❌ <b>Ошибка авто-скана:</b> ${e.message}`);
+      void notifyScanError(e);
     });
 }, 15_000).unref();
 
