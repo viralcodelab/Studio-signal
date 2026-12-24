@@ -192,20 +192,23 @@ if (internalState('threads_manual_reply_handoff_v1') !== 'done') {
 }
 function addEvent(kind, detail = '') { stmt('INSERT INTO events(kind,detail,created_at) VALUES(?,?,?)').run(kind, String(detail).slice(0, 1000), now()); }
 
-async function sendTelegram(text) {
-  const token = setting('telegram_bot_token') || process.env.TELEGRAM_BOT_TOKEN;
-  const chatId = setting('telegram_chat_id') || process.env.TELEGRAM_CHAT_ID;
-  if (!token || !chatId) return;
+async function sendTelegram(text, options = {}) {
+  const token = String(options.token ?? (setting('telegram_bot_token') || process.env.TELEGRAM_BOT_TOKEN || '')).trim();
+  const chatId = String(options.chatId ?? (setting('telegram_chat_id') || process.env.TELEGRAM_CHAT_ID || '')).trim();
   try {
+    if (!token || !chatId) throw new Error('Заполните Bot Token и Chat ID.');
     const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, text: text.slice(0, 4000), parse_mode: 'HTML' }),
       signal: AbortSignal.timeout(5000)
     });
-    if (!response.ok) throw new Error(`Telegram API вернул HTTP ${response.status}`);
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.ok) throw new Error(result.description || `Telegram API вернул HTTP ${response.status}`);
   } catch (e) {
-    addEvent('telegram_error', e.message);
+    const message = String(e.message || 'Ошибка соединения с Telegram').split(token || '\u0000').join('[скрыто]');
+    addEvent('telegram_error', message);
+    if (options.throwOnError) throw new Error(message);
   }
 }
 async function sendScanSummary(scan, autoReplyResult) {
@@ -960,7 +963,13 @@ async function api(req, res, url) {
   }
   if (req.method === 'POST' && route === '/api/settings') { saveSettings(await readBody(req)); addEvent('settings_updated'); return json(res, 200, { ok: true }); }
   if (req.method === 'POST' && route === '/api/telegram/test') {
-    await sendTelegram('🧪 <b>Тестовое сообщение от Studio Signal</b>\nБот подключен и работает!');
+    const body = await readBody(req);
+    await sendTelegram('🧪 <b>Тестовое сообщение от Studio Signal</b>\nБот подключен и работает!', {
+      token: body.token, chatId: body.chatId, throwOnError: true
+    });
+    if (body.token !== undefined && body.chatId !== undefined) {
+      saveSettings({ telegram_bot_token: String(body.token).trim(), telegram_chat_id: String(body.chatId).trim() });
+    }
     return json(res, 200, { ok: true });
   }
   if (req.method === 'GET' && route === '/api/auth/threads') {

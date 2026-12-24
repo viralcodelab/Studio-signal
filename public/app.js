@@ -325,8 +325,11 @@ document.addEventListener('click', async e => {
     const btn = e.target;
     const done = busy(btn, 'Отправляю…');
     try {
-      await api('/api/telegram/test', {});
-      toast('Тестовое сообщение отправлено в Telegram');
+      const token = $('#telegram-bot-token').value.trim(), chatId = $('#telegram-chat-id').value.trim();
+      await api('/api/telegram/test', { token, chatId });
+      state.data.settings.telegram_bot_token = token;
+      state.data.settings.telegram_chat_id = chatId;
+      toast('Сообщение отправлено, настройки Telegram сохранены.');
     } catch (err) { toast(err.message, true); }
     finally { done(); }
   }
