@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studio Signal — B2B</title><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/b2b.css"></head>
+<body><main class="b2b-page">
+  <a href="/#overview">← Studio Signal</a>
+  <h1>Компании B2B</h1>
+  <p>Поиск агентств и продакшенов, подготовка предложений и диалоги с согласившимися компаниями.</p>
+  <section class="panel">
+    <h2>Поиск и отправка</h2>
+    <p id="config"></p>
+    <label>Дневной лимит <input id="cap" type="number" min="20" max="30" value="25"></label>
+    <label><input id="enabled" type="checkbox"> Искать компании автоматически раз в день</label>
+    <div class="b2b-actions"><button id="save" class="btn">Сохранить</button><button id="scan" class="btn btn-primary">Найти компании</button></div>
+    <p id="summary"></p><p id="message" role="status"></p>
+  </section>
+  <section class="panel"><h2>Компании</h2>
+    <p>Результаты поиска требуют проверки. Ссылка Telegram из поисковой выдачи может принадлежать каналу или другой организации. Приглашение открывает бота, и предложение отправляется после нажатия «Start».</p>
+    <div id="companies"></div>
+  </section>
+</main><script type="module" src="/b2b.js"></script></body></html>

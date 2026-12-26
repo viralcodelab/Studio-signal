@@ -5,7 +5,7 @@ const fmt = d => { if (!d) return '—'; const date = new Date(d); return Number
 const relative = d => { if (!d) return 'без даты'; const h = Math.max(0, Math.round((Date.now() - new Date(d).getTime()) / 3600000)); return h < 1 ? 'только что' : h < 24 ? `${h} ч назад` : `${Math.floor(h/24)} дн назад`; };
 const STATUS = { new:'Новый', needs_review:'Уточнить', draft_reply:'Ответ на проверке', handoff:'Передан человеку', replied:'Отвечено' };
 const CONTENT_STATUS = { draft:'Черновик', approved:'Одобрено', scheduled:'Запланировано', published:'Опубликовано', failed:'Ошибка' };
-let state = { active:'overview', data:null, leadFilter:'all', leadSort:'newest', contentFilter:'all', query:'', selectedAssets:[] };
+let state = { active:'overview', data:null, leadFilter:'all', leadMode:'orders', leadSort:'newest', contentFilter:'all', query:'', selectedAssets:[] };
 let toastTimer;
 
 async function api(url, body) {
@@ -19,7 +19,7 @@ function toast(message, error = false) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('visible'), 3200);
 }
 function busy(button, label = 'Подождите…') { const original = button.innerHTML; button.disabled = true; button.innerHTML = `<span class="spinner"></span>${label}`; return () => { button.disabled = false; button.innerHTML = original; }; }
-async function reload({ keepModal = false } = {}) { state.data = await api('/api/bootstrap'); paint(); if (!keepModal) closeDialogs(); }
+async function reload({ keepModal = false } = {}) { state.data = await api('/api/bootstrap'); state.leadMode = state.data.settings.lead_scan_mode === 'prospects' ? 'prospects' : 'orders'; paint(); if (!keepModal) closeDialogs(); }
 function closeDialogs() { for (const d of [$('#lead-dialog'), $('#content-dialog'), $('#generate-dialog')]) if (d.open) d.close(); }
 function go(view) { state.active = view; state.query = ''; location.hash = view; state.data ? paint() : reload(); }
 
@@ -76,15 +76,19 @@ function overview() {
 
 function leadsPage() {
   const all = state.data.leads || [];
-  const filtered = all.filter(l => (state.leadFilter === 'all' || (state.leadFilter === 'open' && ['new','needs_review','draft_reply'].includes(l.status)) || (state.leadFilter === 'review' && ['needs_review','handoff'].includes(l.status)) || (state.leadFilter === 'done' && l.status === 'replied')) && (!state.query || `${l.username} ${l.text} ${l.need}`.toLowerCase().includes(state.query.toLowerCase())));
+  const filtered = all.filter(l => (l.kind || 'orders') === state.leadMode && (state.leadFilter === 'all' || (state.leadFilter === 'open' && ['new','needs_review','draft_reply'].includes(l.status)) || (state.leadFilter === 'review' && ['needs_review','handoff'].includes(l.status)) || (state.leadFilter === 'done' && l.status === 'replied')) && (!state.query || `${l.username} ${l.text} ${l.need}`.toLowerCase().includes(state.query.toLowerCase())));
   filtered.sort((a,b) => state.leadSort === 'oldest' ? new Date(a.created_at) - new Date(b.created_at)
     : state.leadSort === 'score-desc' ? Number(b.score || 0) - Number(a.score || 0)
     : state.leadSort === 'score-asc' ? Number(a.score || 0) - Number(b.score || 0)
     : new Date(b.created_at) - new Date(a.created_at));
   const tabs = [['all','Все'],['open','Активные'],['review','На уточнении'],['done','Отвеченные']];
   return `${pageHeader('Лиды','Поиск по фразам, приоритет свежих запросов, дедупликация и проверка ответа.',`<button class="btn" data-action="add-lead">＋ Тестовый лид</button><button class="btn btn-primary" data-action="scan">⌕ Сканировать</button>`)}
+    <div class="lead-mode-picker"><div class="filters" aria-label="Тип поиска">
+      <button class="filter-tab ${state.leadMode==='orders'?'active':''}" data-lead-mode="orders">Заказы</button>
+      <button class="filter-tab ${state.leadMode==='prospects'?'active':''}" data-lead-mode="prospects">Предложить видео</button>
+    </div><small>${state.leadMode==='orders'?'Люди ищут подрядчика, бюджет от 30 000 ₽.':'Бизнесы с публикациями о продуктах, открытиях и акциях. Интерес и бюджет нужно уточнить.'} Выбранный режим используется и при автосканировании.</small></div>
     <section class="panel"><div class="toolbar"><div class="filters">${tabs.map(([k,t])=>`<button class="filter-tab ${state.leadFilter===k?'active':''}" data-filter="${k}">${t}</button>`).join('')}</div><div class="toolbar-controls"><label class="sort-label" for="lead-sort">Сортировать</label><select class="sort-select" id="lead-sort"><option value="newest" ${state.leadSort==='newest'?'selected':''}>Сначала новые</option><option value="oldest" ${state.leadSort==='oldest'?'selected':''}>Сначала старые</option><option value="score-desc" ${state.leadSort==='score-desc'?'selected':''}>Приоритет: высокий → низкий</option><option value="score-asc" ${state.leadSort==='score-asc'?'selected':''}>Приоритет: низкий → высокий</option></select><input class="search-input" id="lead-search" type="search" aria-label="Поиск по лидам" placeholder="Поиск по тексту или автору…" value="${esc(state.query)}"></div></div>
-      ${filtered.length ? `<div class="lead-table-wrap"><table class="lead-table"><thead><tr><th>Автор</th><th>Пост</th><th>Приоритет</th><th>Статус</th><th>Бюджет</th><th></th></tr></thead><tbody>${filtered.map(leadRow).join('')}</tbody></table></div>` : `<div class="empty-state"><div class="empty-icon">⌕</div><b>${all.length ? 'Ничего не найдено' : 'Очередь лидов пока пуста'}</b><p>${all.length ? 'Измените запрос или фильтр.' : 'Сканируйте собственные тестовые посты или настройте разрешение на поиск публичных постов Threads.'}</p>${all.length ? '' : '<button class="btn btn-primary btn-small" data-nav="settings">Настроить поиск</button>'}</div>`}
+      ${filtered.length ? `<div class="lead-table-wrap"><table class="lead-table"><thead><tr><th>Автор</th><th>Пост</th><th>Приоритет</th><th>Статус</th><th>Бюджет</th><th></th></tr></thead><tbody>${filtered.map(leadRow).join('')}</tbody></table></div>` : `<div class="empty-state"><div class="empty-icon">⌕</div><b>В этом режиме лидов пока нет</b><p>Нажмите «Сканировать», чтобы найти новые публикации.</p></div>`}
     </section>`;
 }
 
@@ -175,7 +179,7 @@ async function openLead(id) {
   const outcomeLabels = {'':'— не задано','contacted':'Связались','quoted':'Запрос цены / КП','deal':'Сделка','junk':'Нецелевой'};
   dialog.innerHTML = `<div class="modal-head"><div><div class="eyebrow">Карточка лида · ${esc(relative(lead.created_at))}</div><h2>@${esc(lead.username||'thread-user')}</h2><p>${esc(lead.platform)} · приоритет ${Number(lead.score)}/100</p></div><button class="modal-close" data-close="lead-dialog" aria-label="Закрыть">×</button></div>
     <div class="modal-body"><div class="detail-meta">${badge(lead.status)}<span class="platform-badge">${esc(lead.reason)}</span>${lead.permalink?`<a class="platform-badge" href="${esc(lead.permalink)}" target="_blank" rel="noreferrer">Открыть исходный пост ↗</a>`:''}</div><div class="detail-text">${esc(lead.text)}</div><div style="height:14px"></div><div class="form-grid"><div class="form-field"><label for="lead-need">Задача</label><input id="lead-need" class="input" value="${esc(lead.need)}" placeholder="Уточнить, что требуется"></div><div class="form-field"><label for="lead-budget">Бюджет</label><input id="lead-budget" class="input" value="${esc(lead.budget)}" placeholder="Не делать предположений"></div><div class="form-field"><label for="lead-timing">Сроки</label><input id="lead-timing" class="input" value="${esc(lead.timing)}" placeholder="Когда нужна услуга"></div><div class="form-field"><label for="lead-status">Дальнейшее действие</label><select id="lead-status" class="input"><option value="new" ${lead.status==='new'?'selected':''}>Оставить активным</option><option value="needs_review" ${lead.status==='needs_review'?'selected':''}>Нужно уточнить</option><option value="handoff" ${lead.status==='handoff'?'selected':''}>Передать человеку</option></select></div><div class="form-field"><label for="lead-outcome">Результат (для аналитики)</label><select id="lead-outcome" class="input">${outcomes.map(v=>`<option value="${v}" ${lead.outcome===v?'selected':''}>${outcomeLabels[v]}</option>`).join('')}</select></div><div class="form-field full"><label for="lead-reply">Черновик комментария</label><textarea id="lead-reply" class="input" rows="3" placeholder="Создайте ответ и проверьте тон перед отправкой">${esc(lead.reply_draft || '')}</textarea><small>Для лида, где не хватает задачи, бюджета или сроков, задайте уточнение либо передайте человеку. Ответ отправляется только по нажатию кнопки.</small></div></div></div>
-    <div class="modal-footer"><button class="btn btn-small" data-action="save-lead" data-id="${esc(lead.id)}">Сохранить карточку</button><div class="modal-actions"><button class="btn btn-small" data-action="handoff-lead" data-id="${esc(lead.id)}">Передать человеку</button><button class="btn btn-small" data-action="draft-reply" data-id="${esc(lead.id)}">Сгенерировать ответ</button><button class="btn btn-primary btn-small" data-action="compose-reply" data-id="${esc(lead.id)}">Открыть ответ в Threads ↗</button></div></div>`;
+    <div class="modal-footer"><button class="btn btn-small" data-action="save-lead" data-id="${esc(lead.id)}">Сохранить карточку</button><div class="modal-actions"><button class="btn btn-small" data-action="handoff-lead" data-id="${esc(lead.id)}">Передать человеку</button><button class="btn btn-small" data-action="draft-reply" data-id="${esc(lead.id)}">Сгенерировать ответ</button>${lead.kind==='prospects'? `<button class="btn btn-small" data-action="followup" data-id="${esc(lead.id)}">Ответ на интерес</button>`:''}<button class="btn btn-primary btn-small" data-action="compose-reply" data-id="${esc(lead.id)}">Открыть ответ в Threads ↗</button></div></div>`;
   const deleteButton = document.createElement('button');
   deleteButton.className = 'btn btn-danger btn-small';
   deleteButton.textContent = 'Удалить лид';
@@ -221,6 +225,9 @@ async function handleAction(el) {
     try { await api('/api/leads/import',{text}); await reload(); toast('Тестовый лид добавлен. У него нет ID исходного поста для отправки ответа.'); } catch(e){toast(e.message,true);}
   } else if (action === 'draft-reply') {
     const done = busy(el,'Готовлю…'); try { const r=await api('/api/leads/draft',{id}); $('#lead-reply').value=r.reply; toast('Черновик готов. Проверьте его перед отправкой.'); } catch(e){toast(e.message,true);} finally{done();}
+  } else if (action === 'followup') {
+    const incoming=prompt('Вставьте сообщение клиента, например «Есть примеры ваших работ?»'); if(!incoming?.trim()) return;
+    const done=busy(el,'Готовлю…'); try { const r=await api('/api/leads/followup',{id,incoming}); $('#lead-reply').value=r.reply; toast('Черновик ответа на интерес готов.'); } catch(e){toast(e.message,true);} finally{done();}
   } else if (action === 'save-lead') {
     try { await saveLead(id); toast('Карточка сохранена.'); } catch(e){toast(e.message,true);}
   } else if (action === 'handoff-lead') {
@@ -310,6 +317,11 @@ async function handleAction(el) {
 }
 
 document.addEventListener('click', async e => {
+  const mode=e.target.closest('[data-lead-mode]'); if(mode){
+    if(mode.dataset.leadMode===state.leadMode) return;
+    try { await api('/api/settings',{lead_scan_mode:mode.dataset.leadMode}); state.data.settings.lead_scan_mode=mode.dataset.leadMode; state.leadMode=mode.dataset.leadMode; state.leadFilter='all'; state.query=''; paint(); } catch(err){toast(err.message,true);}
+    return;
+  }
   const close=e.target.closest('[data-close]'); if(close){$("#"+close.dataset.close).close();return;}
   const nav=e.target.closest('[data-nav], .nav-item'); if(nav){e.preventDefault();go(nav.dataset.nav||nav.dataset.view);$('#sidebar').classList.remove('open');return;}
   const filter=e.target.closest('[data-filter]'); if(filter){state.leadFilter=filter.dataset.filter;paint();return;}

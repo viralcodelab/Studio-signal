@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { createB2B } from './b2b.mjs';
+import { VIDEO_PROSPECT_TERMS, classifyVideoProspect } from './lead-rules.mjs';
 
 const execFileAsync = promisify(execFile);
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -103,6 +105,8 @@ if (!contentColumns.has('ai_generated')) db.exec('ALTER TABLE content ADD COLUMN
 const leadColumns = new Set(db.prepare('PRAGMA table_info(leads)').all().map(row => row.name));
 if (!leadColumns.has('outcome')) db.exec("ALTER TABLE leads ADD COLUMN outcome TEXT NOT NULL DEFAULT ''");
 if (!leadColumns.has('auto_reply_attempted_at')) db.exec("ALTER TABLE leads ADD COLUMN auto_reply_attempted_at TEXT NOT NULL DEFAULT ''");
+if (!leadColumns.has('kind')) db.exec("ALTER TABLE leads ADD COLUMN kind TEXT NOT NULL DEFAULT 'orders'");
+if (!leadColumns.has('draft_attempted_at')) db.exec("ALTER TABLE leads ADD COLUMN draft_attempted_at TEXT NOT NULL DEFAULT ''");
 
 const secretPath = path.join(ROOT, 'data', '.token-key');
 if (!fs.existsSync(secretPath)) fs.writeFileSync(secretPath, crypto.randomBytes(32), { mode: 0o600, flag: 'wx' });
@@ -121,6 +125,7 @@ function unseal(value) {
 }
 
 const defaults = {
+  lead_scan_mode: 'orders',
   scan_interval_minutes: '480',
   auto_scan: 'true',
   scan_mode: 'interval5',
@@ -158,12 +163,14 @@ const lastRefreshAttempt = new Map();
 const now = () => new Date().toISOString();
 const uuid = () => crypto.randomUUID();
 const stmt = (sql) => db.prepare(sql);
+const b2b = createB2B({ db, generateText, addEvent, sendTelegram });
 function setting(key) { return stmt('SELECT value FROM settings WHERE key=?').get(key)?.value ?? ''; }
 function internalState(key) { return stmt('SELECT value FROM app_state WHERE key=?').get(key)?.value ?? ''; }
 function setInternalState(key, value) {
   stmt('INSERT INTO app_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, String(value));
 }
 function saveSettings(patch) {
+  if (Object.hasOwn(patch, 'lead_scan_mode') && !['orders','prospects'].includes(String(patch.lead_scan_mode))) throw new Error('Неизвестный режим поиска.');
   if (Object.hasOwn(patch, 'scan_mode') && !['interval5', 'interval10', 'daily'].includes(String(patch.scan_mode))) throw new Error('Выберите режим сканирования.');
   const scheduleKeys = ['scan_time_1', 'scan_time_2', 'scan_time_3', 'scan_timezone'];
   if (scheduleKeys.some(key => Object.hasOwn(patch, key))) {
@@ -411,24 +418,27 @@ function extractQualification(text, timestamp) {
   if (!timingMatch) missing.push('сроки не указаны');
   return { score, need: needMatch?.[0] || '', budget: budgetMatch?.label || '', timing: timingMatch?.[0] || '', reason: `${freshness ? 'свежий пост' : 'старый пост'}; ${missing.length ? `уточнить: ${missing.join(', ')}` : 'задача, бюджет и сроки указаны'}`, needsHuman: missing.length > 0 };
 }
-function addLead(item, platform = 'threads') {
+function addLead(item, platform = 'threads', kind = 'orders') {
   const text = item.text || '';
   const dedupe = crypto.createHash('sha256').update(`${String(item.username || '').toLowerCase()}|${normalizeText(text)}`).digest('hex');
   const q = extractQualification(text, item.timestamp);
   if (stmt('SELECT 1 FROM dismissed_leads WHERE platform=? AND (external_id=? OR dedupe_key=?)').get(platform, String(item.id || ''), dedupe)) return { added: false, status: 'dismissed' };
   const id = uuid();
   const sensitive = /медицин|лечени|диагноз|болезн|кредит|ипотек|долг|инвести|юрид|адвокат|преступлен|судеб|психолог|насили|дискримин|увольн|пособи/i.test(text);
-  const status = q.needsHuman || sensitive ? 'needs_review' : 'new';
-  const reason = sensitive ? `${q.reason}; чувствительная тема — проверка человеком` : q.reason;
-  const result = stmt(`INSERT OR IGNORE INTO leads(id,platform,external_id,dedupe_key,username,text,permalink,created_at,status,score,reason,need,budget,timing,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, platform, String(item.id || id), dedupe, item.username || '', text,
-      item.permalink || '', item.timestamp || now(), status, q.score, reason, q.need, q.budget, q.timing, now());
-  return result.changes ? { added: true, status, score: q.score } : { added: false, status: 'duplicate' };
+  const prospect = kind === 'prospects' ? classifyVideoProspect(text) : null;
+  if (kind === 'prospects' && !prospect) return { added: false, status: 'rejected' };
+  const status = kind === 'prospects' || q.needsHuman || sensitive ? 'needs_review' : 'new';
+  const reason = prospect?.reason || (sensitive ? `${q.reason}; чувствительная тема — проверка человеком` : q.reason);
+  const score = prospect?.score ?? q.score;
+  const result = stmt(`INSERT OR IGNORE INTO leads(id,platform,external_id,dedupe_key,username,text,permalink,created_at,status,score,reason,need,budget,timing,updated_at,kind)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, platform, String(item.id || id), dedupe, item.username || '', text,
+      item.permalink || '', item.timestamp || now(), status, score, reason, prospect ? 'Предложить рекламное видео' : q.need, prospect ? '' : q.budget, prospect ? '' : q.timing, now(), kind);
+  return result.changes ? { added: true, status, score } : { added: false, status: 'duplicate' };
 }
 function qualifiedLeadRows() {
   return stmt("SELECT * FROM leads ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'needs_review' THEN 1 ELSE 2 END,score DESC,created_at DESC")
-    .all().filter(lead => isVideoEditingRequest(lead.text))
-    .map(lead => ({ ...lead, budget: rubleBudget(lead.text)?.label || '' }));
+    .all().filter(lead => lead.kind === 'prospects' ? Boolean(classifyVideoProspect(lead.text)) : isVideoEditingRequest(lead.text))
+    .map(lead => ({ ...lead, budget: lead.kind === 'prospects' ? '' : rubleBudget(lead.text)?.label || '' }));
 }
 
 async function exchangeThreads(code) {
@@ -497,6 +507,8 @@ async function scanThreads() {
   if (!apiToken) throw new Error('Добавьте APIFY_API_TOKEN в .env (или Railway Variables) и перезапустите приложение');
   apifyScanInProgress = true;
   try {
+    const mode = setting('lead_scan_mode') === 'prospects' ? 'prospects' : 'orders';
+    const terms = mode === 'prospects' ? VIDEO_PROSPECT_TERMS : MOTION_CLIENT_SEARCH_TERMS;
     let total = 0, duplicates = 0, rejected = 0;
     const newLeads = [];
     const ownThreads = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
@@ -518,7 +530,7 @@ async function scanThreads() {
     try {
       response = await fetchJSON('https://api.apify.com/v2/acts/ownscraper~threads-scraper/run-sync-get-dataset-items?' + new URLSearchParams({ maxTotalChargeUsd: chargeCap.toFixed(2), maxItems: '20', format: 'json' }), {
         method: 'POST', headers: { authorization: `Bearer ${apiToken}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ keywords: MOTION_CLIENT_SEARCH_TERMS, maxPostsPerKeyword: 8, sort: 'recent', since })
+        body: JSON.stringify({ keywords: terms, maxPostsPerKeyword: 8, sort: 'recent', since })
       }, 240_000);
     } finally {
       // Актуальный отчёт учитывает фактическое списание. Если Apify временно
@@ -537,16 +549,16 @@ async function scanThreads() {
       const authorId = String(post.authorId || '').trim();
       const normalizedAuthor = String(username).replace(/^@/, '').toLocaleLowerCase('en');
       if ((ownThreads?.user_id && authorId === String(ownThreads.user_id)) || (ownUsername && normalizedAuthor === ownUsername)) { rejected++; continue; }
-      if (!isVideoEditingRequest(body)) { rejected++; continue; }
-      const inserted = addLead({ id, text: body, username, permalink: post.url || '', timestamp: post.createdAt || now() });
+      if (mode === 'prospects' ? !classifyVideoProspect(body) : !isVideoEditingRequest(body)) { rejected++; continue; }
+      const inserted = addLead({ id, text: body, username, permalink: post.url || '', timestamp: post.createdAt || now() }, 'threads', mode);
       if (inserted.added) {
         total++;
         newLeads.push({ username, permalink: post.url || '', text: body });
       } else duplicates++;
     }
-    addEvent('threads_scan', `Новых: ${total}; дублей: ${duplicates}; нерелевантных отфильтровано: ${rejected}; фиксированных запросов: ${MOTION_CLIENT_SEARCH_TERMS.length}`);
+    addEvent('threads_scan', `Режим: ${mode}; новых: ${total}; дублей: ${duplicates}; отфильтровано: ${rejected}; запросов: ${terms.length}`);
     const spent = Number(internalState('apify_usage_usd') || before.spent);
-    return { added: total, newLeads, duplicates, rejected, searched: MOTION_CLIENT_SEARCH_TERMS.length, keyword: 'заказы для моушн-студии', budget: { limit: APIFY_MONTHLY_BUDGET_USD, spent, remaining: Math.max(0, APIFY_MONTHLY_BUDGET_USD - spent) } };
+    return { added: total, newLeads, duplicates, rejected, searched: terms.length, keyword: mode === 'prospects' ? 'предложить видео' : 'заказы для моушн-студии', budget: { limit: APIFY_MONTHLY_BUDGET_USD, spent, remaining: Math.max(0, APIFY_MONTHLY_BUDGET_USD - spent) } };
   } finally {
     apifyScanInProgress = false;
   }
@@ -554,6 +566,16 @@ async function scanThreads() {
 
 async function draftReply(lead) {
   const brief = setting('brand_brief');
+  if (lead.kind === 'prospects') {
+    const fallback = /пекарн|кофейн|десерт|клубник|шоколад|торт/iu.test(lead.text)
+      ? 'Добрый день! Увидели вашу публикацию о продукте. Мы делаем рекламные 2D/3D и ИИ-ролики для бизнеса. Можем предложить идею короткого видео для ваших соцсетей. Интересно посмотреть примеры?'
+      : 'Добрый день! Мы создаём рекламные 2D/3D и ИИ-ролики. Для вашего проекта можно придумать короткое промовидео. Будет интересно посмотреть примеры?';
+    if (!aiProviderStatus().configured) return fallback;
+    const prompt = `Напиши один короткий комментарий на русском от моушн-студии к публикации бизнеса. Естественно поздоровайся, упомяни конкретный продукт или открытие из поста, предложи одну уместную идею рекламного видео и спроси, интересно ли посмотреть реальные примеры. Услуги студии: 2D/3D motion, ИИ-видео, LED и персонажная анимация. Не обещай рост продаж, число заказов и сроки. Не выдумывай кейсы, цены и факты. До 260 символов. Бриф: ${brief || 'моушн-студия'}. Пост: ${lead.text}`;
+    const out = await generateText(prompt, 140);
+    if (!out) throw new Error('ИИ не вернул текст ответа');
+    return out.trim().replace(/^"|"$/g, '').slice(0, 500);
+  }
   if (!aiProviderStatus().configured) {
     const qualification = extractQualification(lead.text, lead.created_at);
     const options = !qualification.budget
@@ -572,6 +594,7 @@ async function draftReply(lead) {
 }
 
 async function autoReplyQualifiedLeads() {
+  if (setting('lead_scan_mode') === 'prospects') return { sent: 0, failed: 0 };
   const ownThreads = stmt('SELECT user_id,username FROM connections WHERE provider=?').get('threads');
   if (setting('auto_reply') !== 'true' || !ownThreads) return { sent: 0, failed: 0 };
   const ownUsername = String(ownThreads.username || '').replace(/^@/, '').toLocaleLowerCase('en');
@@ -580,7 +603,7 @@ async function autoReplyQualifiedLeads() {
   const freshSince = new Date(Date.now() - 48 * 3600_000).toISOString();
   let sent = Number(stmt("SELECT COUNT(*) n FROM leads WHERE platform='threads' AND status='replied' AND updated_at>=?").get(since)?.n || 0);
   let thisRun = 0, failed = 0;
-  const candidates = stmt(`SELECT * FROM leads WHERE platform='threads' AND status IN ('new','needs_review') AND score>=25 AND created_at>=?
+  const candidates = stmt(`SELECT * FROM leads WHERE kind='orders' AND platform='threads' AND status IN ('new','needs_review') AND score>=25 AND created_at>=?
     AND length(auto_reply_attempted_at)=0 ORDER BY score DESC,created_at DESC LIMIT 30`).all(freshSince);
   for (const lead of candidates) {
     if (sent >= cap || thisRun >= 1) break;
@@ -615,6 +638,24 @@ async function autoReplyQualifiedLeads() {
   }
   return { sent: thisRun, failed };
 }
+
+// Подготавливаем черновики для потенциальных клиентов. Публикация остаётся за оператором.
+let prospectDraftBusy = false;
+async function prepareProspectDraft() {
+  if (prospectDraftBusy) return;
+  const lead = stmt("SELECT * FROM leads WHERE kind='prospects' AND reply_draft='' AND draft_attempted_at='' ORDER BY score DESC,created_at DESC LIMIT 1").get();
+  if (!lead) return;
+  prospectDraftBusy = true;
+  stmt('UPDATE leads SET draft_attempted_at=? WHERE id=?').run(now(), lead.id);
+  try {
+    const reply = await draftReply(lead);
+    stmt("UPDATE leads SET reply_draft=?,status='draft_reply',updated_at=? WHERE id=? AND reply_draft=''").run(reply, now(), lead.id);
+    addEvent('prospect_drafted', lead.username);
+  } catch (error) {
+    addEvent('prospect_draft_error', error.message);
+  } finally { prospectDraftBusy = false; }
+}
+setInterval(() => { void prepareProspectDraft(); }, 30_000).unref();
 
 async function createThreadsText(text, replyTo) {
   if (Buffer.byteLength(text, 'utf8') > 500) throw new Error('Ответ длиннее лимита Threads — сократите до 500 UTF-8 байт.');
@@ -990,6 +1031,11 @@ function contentRow(id) { const r = stmt('SELECT * FROM content WHERE id=?').get
 
 async function api(req, res, url) {
   const route = url.pathname;
+  if (route.startsWith('/api/b2b/')) {
+    const body = req.method === 'POST' ? await readBody(req) : {};
+    const result = await b2b.handle(req.method, route, body);
+    return json(res, 200, result);
+  }
   if (req.method === 'GET' && route === '/health') {
     return json(res, 200, { ok: true, timestamp: new Date().toISOString(), uptime: process.uptime() });
   }
@@ -1056,6 +1102,19 @@ async function api(req, res, url) {
     const { id } = await readBody(req); const lead = stmt('SELECT * FROM leads WHERE id=?').get(id); if (!lead) throw new Error('Лид не найден');
     const reply = await draftReply(lead); stmt("UPDATE leads SET reply_draft=?,status='draft_reply',updated_at=? WHERE id=?").run(reply, now(), id); addEvent('reply_drafted', lead.username);
     return json(res, 200, { reply });
+  }
+  if (req.method === 'POST' && route === '/api/leads/followup') {
+    const { id, incoming } = await readBody(req);
+    const lead = stmt('SELECT * FROM leads WHERE id=?').get(id);
+    if (!lead || lead.kind !== 'prospects') throw new Error('Карточка предложения не найдена.');
+    const question = String(incoming || '').trim().slice(0, 1500);
+    if (!question) throw new Error('Вставьте ответ клиента.');
+    const fallback = 'Добрый день! Спасибо за интерес. Можем показать подходящие примеры работ. Подскажите, какой продукт и формат видео вас интересуют?';
+    let reply = fallback;
+    if (aiProviderStatus().configured) {
+      reply = await generateText('Напиши короткий ответ потенциальному клиенту с учётом его сообщения. Предложи обсудить задачу в личке. Не придумывай ссылки, кейсы, цены или гарантии. Если просят примеры и конкретных кейсов нет, предложи подобрать примеры. До 240 символов. Бриф: ' + setting('brand_brief') + '. Пост: ' + lead.text + '. Сообщение клиента: ' + question, 120);
+    }
+    return json(res, 200, { reply: reply.trim().slice(0, 500) });
   }
   if (req.method === 'POST' && route === '/api/leads/update') {
     const b = await readBody(req); stmt('UPDATE leads SET status=?,need=?,budget=?,timing=?,outcome=?,updated_at=? WHERE id=?').run(b.status, b.need || '', b.budget || '', b.timing || '', b.outcome || '', now(), b.id); return json(res, 200, { ok: true });
@@ -1416,6 +1475,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
+  b2b.start();
   console.log(`Studio Signal ready at ${APP_URL}`);
   console.log('Локальная панель привязана к 127.0.0.1. Настройте .env перед подключением аккаунтов.');
 });

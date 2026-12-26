@@ -1,0 +1,12 @@
+.b2b-page{max-width:980px;margin:0 auto;padding:24px 20px 60px}
+.b2b-page h1{font-size:26px;margin:18px 0 6px}
+.b2b-page h2{font-size:17px;margin:0 0 10px}
+.b2b-page p,.b2b-page label{font-size:13px;line-height:1.55}
+.b2b-page .panel{margin:16px 0}
+.b2b-page label{display:block;margin:10px 0}
+.b2b-page input[type=number]{width:75px;padding:5px}
+.b2b-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.b2b-card{border-top:1px solid var(--line);padding:15px 0}
+.b2b-card textarea,.b2b-card input{width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--line);border-radius:7px;font:inherit}
+.b2b-card a,.b2b-page>a{color:#2859d6;overflow-wrap:anywhere}
+#message{color:#97632a}
