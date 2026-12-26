@@ -40,39 +40,7 @@ function leadRow(lead) {
     : '↗';
   return `<tr data-lead="${esc(lead.id)}"><td><div class="lead-author"><span class="mini-avatar">${esc((lead.username || 'T')[0].toUpperCase())}</span>${esc(name)}</div></td><td><div class="lead-excerpt">${esc(lead.text)}</div><div class="priority-meta">${esc(lead.platform)} · ${esc(relative(lead.created_at))}</div></td><td><span class="priority-label">${Number(lead.score)} / 100</span></td><td>${badge(lead.status)}</td><td>${esc(lead.budget || '—')}</td><td>${replyAction}</td></tr>`;
 }
-function overview() {
-  const d = state.data, leads = d.leads || [], fresh = leads.filter(x => Date.now() - new Date(x.created_at).getTime() < 86400000).length;
-  const awaiting = leads.filter(x => ['new','needs_review','draft_reply'].includes(x.status)).length;
-  const week = (d.content || []).filter(x => new Date(x.created_at).getTime() > Date.now() - 7*86400000).length;
-  const hot = [...leads].filter(x => !['replied','handoff'].includes(x.status)).sort((a,b) => b.score-a.score).slice(0,4);
-  const queue = (d.content || []).filter(x => ['draft','approved','failed'].includes(x.status)).slice(0,3);
-  const evt = (d.events || []).slice(0,5);
-  const actions = `<button class="btn btn-primary" data-action="scan">⌕ &nbsp;Сканировать Threads</button><button class="btn" data-nav="content">＋ &nbsp;Новый контент</button>`;
-  return `${pageHeader('Обзор','Свежие запросы, очередь ответов и контент-план на одной панели.',actions)}
-    <div class="grid kpi-grid">
-      <article class="kpi-card"><div class="kpi-top">Всего лидов <span class="kpi-icon">◎</span></div><div class="kpi-value">${leads.length}</div><div class="kpi-foot">В локальной базе</div></article>
-      <article class="kpi-card"><div class="kpi-top">Новые за 24 часа <span class="kpi-icon">↗</span></div><div class="kpi-value">${fresh}</div><div class="kpi-foot accent">Свежие запросы наверху очереди</div></article>
-      <article class="kpi-card"><div class="kpi-top">Нужны действия <span class="kpi-icon">◷</span></div><div class="kpi-value">${awaiting}</div><div class="kpi-foot">Лиды и ответы на проверке</div></article>
-      <article class="kpi-card"><div class="kpi-top">Материалы за неделю <span class="kpi-icon">▣</span></div><div class="kpi-value">${week}<span style="font-size:13px;color:#99a3b2"> / 3</span></div><div class="kpi-foot">Ориентир из ТЗ: 3 ролика в неделю</div></article>
-    </div>
-    <div class="grid overview-columns">
-      <section class="panel"><div class="panel-head"><div><h2>Приоритетные лиды</h2><p>Свежесть + явные задача, бюджет и сроки</p></div><button class="text-link" data-nav="leads">Все лиды&nbsp; ↗</button></div>
-        ${hot.length ? hot.map(l => `<div class="priority-item" data-lead="${esc(l.id)}"><span class="mini-avatar">${esc((l.username||'T')[0].toUpperCase())}</span><div class="priority-copy"><b>@${esc(l.username || 'thread-user')}</b><p>${esc(l.text)}</p><div class="priority-meta"><span class="score">${Number(l.score)} pts</span><span>${esc(relative(l.created_at))}</span><span>${esc(l.budget || 'бюджет неизвестен')}</span></div></div><span class="priority-arrow">↗</span></div>`).join('') : `<div class="empty-state"><div class="empty-icon">◎</div><b>Лидов пока нет</b><p>Подключите Threads, добавьте поисковые фразы и выполните первый скан.</p><button class="btn btn-primary btn-small" data-nav="settings">Настроить Threads</button></div>`}
-      </section>
-      <div class="side-stack">
-        <section class="panel"><div class="panel-head"><div><h2>Контент на проверке</h2><p>Перед публикацией нужно ваше одобрение</p></div><button class="text-link" data-nav="content">Открыть&nbsp; ↗</button></div>
-          ${queue.length ? `<div class="approval-list">${queue.map(c => `<div class="approval-item"><strong>${esc(c.title)}</strong><p>${esc(c.caption || c.hook || 'Добавьте подпись и проверьте сценарий.')}</p><div class="approval-actions">${badge(c.status,true)}<button class="btn btn-small" data-action="edit-content" data-id="${esc(c.id)}">Проверить</button></div></div>`).join('')}</div>` : `<div class="empty-state"><div class="empty-icon">▣</div><b>Очередь свободна</b><p>Создайте концепцию и получите несколько сценариев на выбор.</p></div>`}
-        </section>
-        <section class="panel"><div class="panel-head"><div><h2>Быстрые действия</h2><p>Следующий шаг в рабочих процессах</p></div></div><div class="quick-actions">
-          <button class="quick-action" data-action="scan"><span>⌕</span><b>Искать запросы</b><small>Сканировать ключевые фразы</small></button>
-          <button class="quick-action" data-action="generate-week"><span>✳</span><b>Идеи видео на неделю</b><small>Сгенерировать 3 сценария</small></button>
-        </div></section>
-        <section class="panel"><div class="panel-head"><div><h2>Последние события</h2><p>Локальный журнал действий</p></div><button class="text-link" data-nav="analytics">Подробнее&nbsp; ↗</button></div>
-          ${evt.length ? `<div class="activity-list">${evt.map(e => `<div class="activity-row"><span class="activity-mark">${e.kind.includes('error')?'!':'·'}</span><div>${esc(e.detail || e.kind)}<small>${esc(e.kind)} · ${esc(fmt(e.created_at))}</small></div></div>`).join('')}</div>` : `<div class="activity-row">Нет событий — настройте интеграции и запустите скан.</div>`}
-        </section>
-      </div>
-    </div>`;
-}
+function overview() { return renderOverview({ state, esc, relative, fmt, badge, pageHeader }); }
 
 function leadsPage() {
   const all = state.data.leads || [];
@@ -376,3 +344,4 @@ for(const dialog of [$('#lead-dialog'),$('#content-dialog')]) dialog.addEventLis
 window.addEventListener('hashchange',()=>{const v=location.hash.slice(1);if(['overview','leads','content','analytics','settings'].includes(v)&&v!==state.active){state.active=v;paint()}});
 
 try { const initial=location.hash.slice(1); if(['overview','leads','content','analytics','settings'].includes(initial)) state.active=initial; await reload(); showNoticeFromQuery(); } catch(e){ $('#app-view').innerHTML=`<section class="panel"><h1>Не удалось загрузить Studio Signal</h1><p>${esc(e.message)}</p><button class="btn btn-primary" onclick="location.reload()">Повторить</button></section>`; }
+import { renderOverview } from './overview.js';

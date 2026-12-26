@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createB2B } from './b2b.mjs';
 import { VIDEO_PROSPECT_TERMS, classifyVideoProspect } from './lead-rules.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -163,7 +162,6 @@ const lastRefreshAttempt = new Map();
 const now = () => new Date().toISOString();
 const uuid = () => crypto.randomUUID();
 const stmt = (sql) => db.prepare(sql);
-const b2b = createB2B({ db, generateText, addEvent, sendTelegram });
 function setting(key) { return stmt('SELECT value FROM settings WHERE key=?').get(key)?.value ?? ''; }
 function internalState(key) { return stmt('SELECT value FROM app_state WHERE key=?').get(key)?.value ?? ''; }
 function setInternalState(key, value) {
@@ -1031,11 +1029,6 @@ function contentRow(id) { const r = stmt('SELECT * FROM content WHERE id=?').get
 
 async function api(req, res, url) {
   const route = url.pathname;
-  if (route.startsWith('/api/b2b/')) {
-    const body = req.method === 'POST' ? await readBody(req) : {};
-    const result = await b2b.handle(req.method, route, body);
-    return json(res, 200, result);
-  }
   if (req.method === 'GET' && route === '/health') {
     return json(res, 200, { ok: true, timestamp: new Date().toISOString(), uptime: process.uptime() });
   }
@@ -1043,7 +1036,7 @@ async function api(req, res, url) {
     const settingObj = Object.fromEntries(stmt('SELECT key,value FROM settings').all().map(r => [r.key, r.value]));
     const apifySpent = Number(internalState('apify_usage_usd') || 0);
     const allQualifiedLeads = qualifiedLeadRows();
-    const leadRows = allQualifiedLeads.slice(0, 200);
+    const leadRows = allQualifiedLeads;
     const contentRows = stmt('SELECT * FROM content ORDER BY updated_at DESC LIMIT 100').all().map(cleanContent);
     const counts = { total: allQualifiedLeads.length, open: allQualifiedLeads.filter(lead => ['new','needs_review','draft_reply'].includes(lead.status)).length, replied: allQualifiedLeads.filter(lead => lead.status === 'replied').length };
     const events = stmt('SELECT * FROM events ORDER BY id DESC LIMIT 8').all();
@@ -1475,7 +1468,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  b2b.start();
   console.log(`Studio Signal ready at ${APP_URL}`);
   console.log('Локальная панель привязана к 127.0.0.1. Настройте .env перед подключением аккаунтов.');
 });
